@@ -58,6 +58,7 @@ import {
   type ProxyConfig,
 } from './core/proxy.js';
 import { readBrandEnv } from './core/env.js';
+import { normalizeHoldoutPct } from './core/holdout.js';
 import { getAllowedModelBases, setAllowedModelBases } from './core/applicability.js';
 import { guardProxyRequest, parseAllowedHosts } from './core/request-guard.js';
 import {
@@ -3640,6 +3641,8 @@ async function main(): Promise<void> {
     upstreamRegistry = buildUpstreamRegistry(parseUpstreamHosts(readBrandEnv('UPSTREAM_HOSTS')));
     const followHosts = !/^(?:0|false|off|no)$/i.test((readBrandEnv('FOLLOW_HOSTS') ?? '').trim());
     const DEFAULT_NODE_MAX_REQUEST_BYTES = 64 << 20;
+    const holdoutPct = normalizeHoldoutPct(readBrandEnv('HOLDOUT_PCT'));
+    const holdoutSeed = readBrandEnv('HOLDOUT_SEED')?.trim() || undefined;
     config = {
     fetch: upstreamFetch.fetch,
     authToken: anthropicAuthToken,
@@ -3662,6 +3665,7 @@ async function main(): Promise<void> {
     followHosts,
     upstreamRegistry,
     enabledProviders: () => getEnabledProviders(),
+    ...(holdoutPct > 0 ? { holdoutPct, ...(holdoutSeed ? { holdoutSeed } : {}) } : {}),
     // Per-request transform options:
     //   1. Runtime kill switch — when the dashboard "passthrough" toggle
     //      is off, force compress=false so /v1/messages forwards
@@ -3690,8 +3694,19 @@ async function main(): Promise<void> {
         Number.isFinite(parsedHorizon) && parsedHorizon >= 1 && parsedHorizon <= 100
           ? { historyAmortizationHorizon: parsedHorizon }
           : {};
+      const rawBudgetMs = (readBrandEnv('TRANSFORM_BUDGET_MS') ?? '').trim();
+      const parsedBudgetMs = rawBudgetMs ? Number.parseInt(rawBudgetMs, 10) : NaN;
+      const budgetOpt =
+        Number.isFinite(parsedBudgetMs) && parsedBudgetMs > 0
+          ? { transformBudgetMs: parsedBudgetMs }
+          : {};
+      const immutablePrefixHygiene = /^(1|true|yes|on)$/i.test(
+        (readBrandEnv('HYGIENE_IMMUTABLE') ?? '').trim(),
+      );
       return {
         ...horizonOpt,
+        ...budgetOpt,
+        ...(immutablePrefixHygiene ? { immutablePrefixHygiene: true } : {}),
         ...(hasDisabledStage ? { stageToggles: toggles } : {}),
         ...(trustAdjacentToolRounds !== undefined ? { separateAdjacentToolPairs: trustAdjacentToolRounds } : {}),
       };

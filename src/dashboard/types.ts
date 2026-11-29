@@ -89,6 +89,9 @@ export interface StatsPayload {
   text_hygiene_saved_chars?: number;
   hydration_tokens?: number;
   baseline_sources?: Record<string, number>;
+  cohort_comparison?: Record<string, unknown>;
+  stage_latency_ms?: Record<string, { count: number; p50: number; p95: number; p99: number; max: number }>;
+  budget_exceeded_events?: number;
   imaging_health?: Array<{
     model: string;
     state: 'ok' | 'suspect' | 'rejected';

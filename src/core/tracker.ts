@@ -33,6 +33,23 @@ export interface TrackEvent {
   scope?: FicheScope;
   optical_outcome?: OpticalOutcome;
   hygiene_outcome?: HygieneOutcome;
+  cohort?: 'treatment' | 'holdout';
+  stage_ms?: Record<string, number>;
+  transform_budget_exceeded?: boolean;
+  google_composition?: {
+    system_chars: number;
+    tools_chars: number;
+    history_chars: number;
+    tail_chars: number;
+    inline_image_chars: number;
+    total_chars: number;
+    content_turns: number;
+    prefix_digest: string;
+    system_digest: string;
+    tools_digest: string;
+    prefix_stable: boolean | null;
+    first_mutated_section: 'system' | 'tools' | 'history' | 'none' | null;
+  };
   priced?: boolean;
   price_source?: PriceSource;
   baseline_source?: BaselineSource;
@@ -290,6 +307,26 @@ export function toTrackEvent(ev: ProxyEvent): TrackEvent {
     if (info.scope) out.scope = info.scope;
     if (info.opticalOutcome) out.optical_outcome = info.opticalOutcome;
     if (info.hygieneOutcome) out.hygiene_outcome = info.hygieneOutcome;
+    if (info.cohort) out.cohort = info.cohort;
+    if (info.stageMs && Object.keys(info.stageMs).length > 0) out.stage_ms = info.stageMs;
+    if (info.transformBudgetExceeded) out.transform_budget_exceeded = true;
+    if (info.googleComposition) {
+      const gc = info.googleComposition;
+      out.google_composition = {
+        system_chars: gc.systemChars,
+        tools_chars: gc.toolsChars,
+        history_chars: gc.historyChars,
+        tail_chars: gc.tailChars,
+        inline_image_chars: gc.inlineImageChars,
+        total_chars: gc.totalChars,
+        content_turns: gc.contentTurns,
+        prefix_digest: gc.prefixDigest,
+        system_digest: gc.systemDigest,
+        tools_digest: gc.toolsDigest,
+        prefix_stable: gc.prefixStable,
+        first_mutated_section: gc.firstMutatedSection,
+      };
+    }
     if (info.priced !== undefined) out.priced = info.priced;
     if (info.priceSource) out.price_source = info.priceSource;
     if (info.baselineSource) out.baseline_source = info.baselineSource;

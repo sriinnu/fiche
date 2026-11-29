@@ -37,6 +37,7 @@ import type { ProxyEvent } from './core/proxy.js';
 import type { TrackEvent } from './core/tracker.js';
 import { anthropicReadRate, anthropicWriteRate5m, estimateBillUsd, inputUsdPerMtok, isPricedModel, priceMode, priceSourceFor, PRICE_SNAPSHOT, resolvePricing, type PriceSource } from './core/pricing.js';
 import { imagingHealthIssues } from './core/imaging-health.js';
+import { CohortAccumulator, type Cohort } from './core/holdout.js';
 import type { BaselineSource } from './core/transform.js';
 import { readTurnReport } from './turn-report.js';
 import {
@@ -65,7 +66,12 @@ import {
   type ListOptions,
   type SessionsPaths,
 } from './sessions.js';
-import { aggregateEventsFile, summaryToJson } from './stats.js';
+import {
+  aggregateEventsFile,
+  recordStageLatencyMap,
+  summarizeStageLatencies,
+  summaryToJson,
+} from './stats.js';
 // Server-rendered UI (htmx + Alpine, vendored). No client bundle - the
 // fragments module renders finished HTML from the same payloads the JSON
 // endpoints serve.
@@ -785,6 +791,9 @@ export class DashboardState {
   private readonly dailyByDateModel = new Map<string, Map<string, DailyBucket>>();
   private readonly dailyOtherSupported = new Map<string, boolean>();
   private readonly baselineSources = new Map<string, number>();
+  private readonly cohortComparison = new CohortAccumulator();
+  private readonly stageLatencies = new Map<string, { values: number[]; seen: number }>();
+  private budgetExceededEvents = 0;
   private apiStatsCache: { sig: string; body: Record<string, unknown> } | null = null;
   private apiStatsInFlight: { sig: string; promise: Promise<Record<string, unknown> | null> } | null = null;
   private apiSessionsCache: { sig: string; result: AggregateResult } | null = null;
@@ -1006,6 +1015,14 @@ export class DashboardState {
     baselineSource?: BaselineSource;
     cliffAvoided: boolean;
     cliffUsd: number;
+    cohort?: Cohort;
+    sessionKey?: string;
+    statusOk?: boolean;
+    rawInputTokens?: number;
+    rawCacheReadTokens?: number;
+    prefixAttribution?: string;
+    stageMs?: Record<string, number>;
+    budgetExceeded?: boolean;
     measurement?: {
       textChars: number;
       thinkingChars: number;
@@ -1044,8 +1061,23 @@ export class DashboardState {
       baselineSource,
       cliffAvoided,
       cliffUsd,
+      cohort,
+      sessionKey,
+      statusOk,
+      rawInputTokens,
+      rawCacheReadTokens,
+      prefixAttribution,
+      stageMs,
+      budgetExceeded,
       measurement,
     } = args;
+
+    if (stageMs) {
+      recordStageLatencyMap(this.stageLatencies, stageMs);
+    }
+    if (budgetExceeded) {
+      this.budgetExceededEvents += 1;
+    }
 
     const totals = this.totalsForModel(model);
     const daily = this.dailyBucketFor(localDateKey(eventMs), model);
@@ -1152,6 +1184,19 @@ export class DashboardState {
             });
         rowActualUsdKosha = bill ?? ((actualInputEff + outputEquiv) * ASSUMED_INPUT_USD_PER_MTOK) / 1e6;
       }
+      if (cohort) {
+        this.cohortComparison.record({
+          cohort,
+          sessionKey: sessionKey ?? sid,
+          statusOk,
+          hasUsage: haveUsage,
+          inputTokens: rawInputTokens ?? rawActual,
+          cacheReadTokens: rawCacheReadTokens ?? cr,
+          prefixAttribution,
+          priced: priced && priceMode() === 'kosha',
+          billedUsd: rowActualUsdKosha,
+        });
+      }
       if (compressed) {
         totals.compressedPaidRequests += 1;
         totals.compressedActualInputWeighted += actualInputEff;
@@ -1163,6 +1208,17 @@ export class DashboardState {
         totals.passthroughOutputWeighted += outputEquiv;
         totals.passthroughActualUsdKosha += rowActualUsdKosha;
       }
+    } else if (cohort) {
+      this.cohortComparison.record({
+        cohort,
+        sessionKey: sessionKey ?? sid,
+        statusOk,
+        hasUsage: haveUsage,
+        inputTokens: rawInputTokens ?? rawActual,
+        cacheReadTokens: rawCacheReadTokens ?? cr,
+        prefixAttribution,
+        priced: false,
+      });
     }
 
     if (typeof sid === 'string' && sid.length > 0) {
@@ -1612,6 +1668,14 @@ export class DashboardState {
       baselineSource: info?.baselineSource,
       cliffAvoided: Boolean(info?.cliffAvoided),
       cliffUsd: info?.cliffAvoided?.savedUsd ?? 0,
+      cohort: info?.cohort,
+      sessionKey: info?.sessionKey,
+      statusOk: ev.status >= 200 && ev.status < 300,
+      rawInputTokens: rawActual,
+      rawCacheReadTokens: google || gpt ? (u?.cached_tokens ?? 0) : cr,
+      prefixAttribution: info?.prefixAttribution,
+      stageMs: info?.stageMs,
+      budgetExceeded: info?.transformBudgetExceeded,
       measurement: ev.measurement,
     });
 
@@ -2028,6 +2092,14 @@ export class DashboardState {
             baselineSource: t.baseline_source,
             cliffAvoided,
             cliffUsd,
+            cohort: t.cohort,
+            sessionKey: (t as { session_key?: string }).session_key,
+            statusOk: t.status >= 200 && t.status < 300,
+            rawInputTokens: rawActual,
+            rawCacheReadTokens: google || gpt ? cachedTok : cr,
+            prefixAttribution: t.prefix_attribution,
+            stageMs: t.stage_ms,
+            budgetExceeded: t.transform_budget_exceeded,
             measurement,
           });
 
@@ -2402,6 +2474,9 @@ export class DashboardState {
       text_hygiene_saved_chars: totals.textHygieneSavedChars,
       hydration_tokens: totals.hydrationTokens,
       baseline_sources: Object.fromEntries(this.baselineSources),
+      cohort_comparison: this.cohortComparison.summarize(),
+      stage_latency_ms: summarizeStageLatencies(this.stageLatencies),
+      budget_exceeded_events: this.budgetExceededEvents,
       imaging_health: imagingHealthIssues(),
       cliff_avoided_events: totals.cliffAvoidedEvents,
       cliff_saved_usd: round4(totals.cliffSavedUsd),

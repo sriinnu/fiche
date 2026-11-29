@@ -360,6 +360,8 @@ interface OpenAIResolvedOptions {
   clientSessionId?: string;
   clientSessionSource?: ClientSessionSource;
   claudeCodeSessionId?: string;
+  transformBudgetMs?: number;
+  immutablePrefixHygiene?: boolean;
 }
 
 const DEFAULTS: OpenAIResolvedOptions = {
@@ -379,6 +381,8 @@ const DEFAULTS: OpenAIResolvedOptions = {
   explicitPromptCacheBreakpoints: true,
   stageToggles: {},
   cleanUserPayloads: false,
+  transformBudgetMs: 0,
+  immutablePrefixHygiene: false,
 };
 
 function resolveOptions(opts: TransformOptions): OpenAIResolvedOptions {
@@ -406,6 +410,8 @@ function resolveOptions(opts: TransformOptions): OpenAIResolvedOptions {
     clientSessionId: opts.clientSessionId,
     clientSessionSource: opts.clientSessionSource,
     claudeCodeSessionId: opts.claudeCodeSessionId,
+    transformBudgetMs: opts.transformBudgetMs ?? DEFAULTS.transformBudgetMs,
+    immutablePrefixHygiene: opts.immutablePrefixHygiene ?? DEFAULTS.immutablePrefixHygiene,
   };
 }
 
@@ -2040,6 +2046,7 @@ export async function transformOpenAIChatCompletions(
     return { body, info };
   }
 
+  const tParseChat = typeof performance !== 'undefined' ? performance.now() : Date.now();
   let req: OpenAIChatRequest;
   try {
     req = JSON.parse(new TextDecoder().decode(body));
@@ -2047,6 +2054,10 @@ export async function transformOpenAIChatCompletions(
     info.reason = `parse_error: ${(e as Error).message}`;
     return { body, info };
   }
+  const parseChatMs = Math.round(
+    Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tParseChat) * 10,
+  ) / 10;
+  info.stageMs = { parse: parseChatMs };
   if (!Array.isArray(req.messages)) {
     info.reason = 'parse_error: messages must be an array';
     return { body, info };
@@ -2110,16 +2121,20 @@ export async function transformOpenAIChatCompletions(
         firstUserText: earlyFirstUser,
         sessionCacheCold: sessionState.cold,
         circuitBreakerState: chatBreakerState,
+        transformBudgetMs: o.transformBudgetMs,
+        immutablePrefixHygiene: o.immutablePrefixHygiene,
         liveTailTexts: (!effectiveImageCompress || hybridTextMmu) ? extractChatLiveTailTexts(req.messages) : undefined,
         appendTailHydration: (!effectiveImageCompress || hybridTextMmu) ? (blk) => appendChatTailHydration(req, blk) : undefined,
       })
     : undefined;
   let hygieneChanged = Boolean(hygieneStats?.changed);
   let hygieneTailHydrated = Boolean(hygieneStats?.tailHydrated);
+  if (hygieneStats) {
+    foldHygieneProvenance(info, hygieneStats, 'set');
+  }
   if (hygieneStats?.changed || hygieneStats?.tailHydrated) {
     info.textHygieneSavedChars = hygieneStats.savedChars;
     info.textHygieneSavedTokens = hygieneStats.savedTokens;
-    foldHygieneProvenance(info, hygieneStats, 'set');
     info.textHygieneBlocks = hygieneStats.blocks;
     info.textHygieneStages = [...hygieneStats.stages];
     if (hygieneStats.cliffAvoided) info.cliffAvoided = hygieneStats.cliffAvoided;
@@ -2163,7 +2178,10 @@ export async function transformOpenAIChatCompletions(
       firstUserText: earlyFirstUser,
       sessionCacheCold: sessionState.cold,
       circuitBreakerState: chatBreakerState,
+      transformBudgetMs: o.transformBudgetMs,
+      immutablePrefixHygiene: o.immutablePrefixHygiene,
     });
+    foldHygieneProvenance(targetInfo, fb, 'add');
     if (!fb.changed) return false;
     if (targetReq === req) {
       hygieneChanged = true;
@@ -2172,7 +2190,6 @@ export async function transformOpenAIChatCompletions(
     }
     targetInfo.textHygieneSavedChars = (targetInfo.textHygieneSavedChars ?? 0) + fb.savedChars;
     targetInfo.textHygieneSavedTokens = (targetInfo.textHygieneSavedTokens ?? 0) + fb.savedTokens;
-    foldHygieneProvenance(targetInfo, fb, 'add');
     targetInfo.textHygieneBlocks = (targetInfo.textHygieneBlocks ?? 0) + fb.blocks;
     targetInfo.textHygieneStages = [...new Set([...(targetInfo.textHygieneStages ?? []), ...fb.stages])];
     if (!targetInfo.cliffAvoided && fb.cliffAvoided) targetInfo.cliffAvoided = fb.cliffAvoided;
@@ -2193,6 +2210,7 @@ export async function transformOpenAIChatCompletions(
       info.outgoingTextChars = countOutgoingTextChars(req);
       return { body: getPinBody(), info };
     }
+    info.reason = info.transformBudgetExceeded ? 'transform_budget_exceeded' : 'image_disabled';
     info.reason = 'image_disabled';
     if (pinChars > 0) info.outgoingTextChars = countOutgoingTextChars(req);
     return { body: getPinBody(), info };
@@ -2667,6 +2685,7 @@ export async function transformOpenAIResponses(
     return { body, info };
   }
 
+  const tParseResp = typeof performance !== 'undefined' ? performance.now() : Date.now();
   let req: ResponsesRequest;
   try {
     req = JSON.parse(new TextDecoder().decode(body));
@@ -2674,6 +2693,10 @@ export async function transformOpenAIResponses(
     info.reason = `parse_error: ${(e as Error).message}`;
     return { body, info };
   }
+  const parseRespMs = Math.round(
+    Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tParseResp) * 10,
+  ) / 10;
+  info.stageMs = { parse: parseRespMs };
   const inputWasString = typeof req.input === 'string';
   const originalInputString = inputWasString ? (req.input as string) : undefined;
   let inputItems: Array<ResponsesInputItem | Record<string, unknown>>;
@@ -2740,6 +2763,8 @@ export async function transformOpenAIResponses(
         firstUserText: earlyRespFirstUser,
         sessionCacheCold: sessionState.cold,
         circuitBreakerState: respBreakerState,
+        transformBudgetMs: o.transformBudgetMs,
+        immutablePrefixHygiene: o.immutablePrefixHygiene,
         liveTailTexts: (!effectiveImageCompress || hybridTextMmu)
           ? extractResponsesLiveTailTexts(inputWasString, originalInputString, inputItems)
           : undefined,
@@ -2748,10 +2773,12 @@ export async function transformOpenAIResponses(
     : undefined;
   let hygieneChangedResp = Boolean(hygieneStats?.changed);
   let hygieneTailHydratedResp = Boolean(hygieneStats?.tailHydrated);
+  if (hygieneStats) {
+    foldHygieneProvenance(info, hygieneStats, 'set');
+  }
   if (hygieneStats?.changed || hygieneStats?.tailHydrated) {
     info.textHygieneSavedChars = hygieneStats.savedChars;
     info.textHygieneSavedTokens = hygieneStats.savedTokens;
-    foldHygieneProvenance(info, hygieneStats, 'set');
     info.textHygieneBlocks = hygieneStats.blocks;
     info.textHygieneStages = [...hygieneStats.stages];
     if (hygieneStats.cliffAvoided) info.cliffAvoided = hygieneStats.cliffAvoided;
@@ -2792,14 +2819,16 @@ export async function transformOpenAIResponses(
       firstUserText: earlyRespFirstUser,
       sessionCacheCold: sessionState.cold,
       circuitBreakerState: respBreakerState,
+      transformBudgetMs: o.transformBudgetMs,
+      immutablePrefixHygiene: o.immutablePrefixHygiene,
     });
+    foldHygieneProvenance(info, fb, 'add');
     if (!fb.changed) return false;
     hygieneChangedResp = true;
     cachedPinBodyResp = undefined;
     cachedPinOutgoingResp = undefined;
     info.textHygieneSavedChars = (info.textHygieneSavedChars ?? 0) + fb.savedChars;
     info.textHygieneSavedTokens = (info.textHygieneSavedTokens ?? 0) + fb.savedTokens;
-    foldHygieneProvenance(info, fb, 'add');
     info.textHygieneBlocks = (info.textHygieneBlocks ?? 0) + fb.blocks;
     info.textHygieneStages = [...new Set([...(info.textHygieneStages ?? []), ...fb.stages])];
     if (!info.cliffAvoided && fb.cliffAvoided) info.cliffAvoided = fb.cliffAvoided;
@@ -2820,7 +2849,7 @@ export async function transformOpenAIResponses(
       info.outgoingTextChars = countResponsesOutgoingTextChars(req);
       return { body: getPinBodyResp(), info };
     }
-    info.reason = 'image_disabled';
+    info.reason = info.transformBudgetExceeded ? 'transform_budget_exceeded' : 'image_disabled';
     if (pinChars > 0) info.outgoingTextChars = countResponsesOutgoingTextChars(req);
     return { body: getPinBodyResp(), info };
   }
@@ -2985,9 +3014,12 @@ export async function transformOpenAIResponses(
       firstUserText: earlyRespFirstUser,
       sessionCacheCold: sessionState.cold,
       circuitBreakerState: respBreakerState,
+      transformBudgetMs: o.transformBudgetMs,
+      immutablePrefixHygiene: o.immutablePrefixHygiene,
       liveTailTexts: extractResponsesLiveTailTexts(inputWasString, originalInputString, inputItems),
       appendTailHydration: (blk) => appendResponsesTailHydration(req, blk),
     });
+    foldHygieneProvenance(info, fb, 'add');
     if (!fb.changed && !fb.tailHydrated) return false;
     if (fb.changed) hygieneChangedResp = true;
     if (fb.tailHydrated) hygieneTailHydratedResp = true;
@@ -2995,7 +3027,6 @@ export async function transformOpenAIResponses(
     cachedPinOutgoingResp = undefined;
     info.textHygieneSavedChars = (info.textHygieneSavedChars ?? 0) + fb.savedChars;
     info.textHygieneSavedTokens = (info.textHygieneSavedTokens ?? 0) + fb.savedTokens;
-    foldHygieneProvenance(info, fb, 'add');
     info.textHygieneBlocks = (info.textHygieneBlocks ?? 0) + fb.blocks;
     const mergedStages = new Set([...(info.textHygieneStages ?? []), ...fb.stages]);
     info.textHygieneStages = [...mergedStages];

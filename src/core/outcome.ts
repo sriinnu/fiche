@@ -47,7 +47,8 @@ export type OpticalOutcome =
   | 'unpriced'
   | 'failed'
   | 'not_eligible'
-  | 'upstream_rejected';
+  | 'upstream_rejected'
+  | 'holdout';
 
 /**
  * - `changed`:       hygiene rewrote text.
@@ -55,8 +56,9 @@ export type OpticalOutcome =
  * - `no_change`:     hygiene was eligible and left the request unchanged.
  * - `off`:           hygiene is switched off by mode.
  * - `not_eligible`:  the request was out of scope or compression was off.
+ * - `holdout`:       assigned to the un-transformed control cohort.
  */
-export type HygieneOutcome = 'changed' | 'hydrated_only' | 'no_change' | 'off' | 'not_eligible';
+export type HygieneOutcome = 'changed' | 'hydrated_only' | 'no_change' | 'off' | 'not_eligible' | 'holdout';
 
 export function resolveScope(args: {
   compressEnabled: boolean;
@@ -82,6 +84,7 @@ export interface OutcomeInfo {
   readonly baselineTokens?: number;
   readonly baselineProbeStatus?: 'ok' | 'partial' | 'failed';
   readonly textHygieneStages?: readonly string[];
+  readonly cohort?: 'treatment' | 'holdout';
 }
 
 export type BaselineProvenanceSource =
@@ -132,6 +135,9 @@ export function classifyOutcomes(
     unpricedGate: boolean;
   },
 ): { opticalOutcome: OpticalOutcome; hygieneOutcome: HygieneOutcome } {
+  if (info.cohort === 'holdout') {
+    return { opticalOutcome: 'holdout', hygieneOutcome: 'holdout' };
+  }
   const reason = info.reason ?? '';
   const failed = reason.startsWith('transform_error_fail_open');
   let opticalOutcome: OpticalOutcome;

@@ -4,8 +4,15 @@
  */
 
 import { readBrandEnv } from './env.js';
+import { assignSessionCohort, normalizeHoldoutPct, type Cohort } from './holdout.js';
 import { markCacheDead, noteCacheOutcome, noteRollingCacheHealth, responseLeftNoCache } from './session-state.js';
-import { transformRequest, type TransformOptions, type TransformInfo } from './transform.js';
+import {
+  sha8,
+  transformRequest,
+  type ClientSessionSource,
+  type TransformOptions,
+  type TransformInfo,
+} from './transform.js';
 import { isClaudeModel, transformOpenAIChatCompletions, transformOpenAIResponses } from './openai.js';
 import {
   isAnthropicMessagesPath,
@@ -163,6 +170,10 @@ export interface ProxyConfig {
   fetch?: typeof globalThis.fetch;
   /** Optional Edge Runtime hook (`ctx.waitUntil`) to keep async telemetry alive past response return. */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /** Bold B: deterministic percentage (`0..50`, default `0`) of sessions routed as untouched control holdouts. */
+  holdoutPct?: number;
+  /** Bold B: optional hash seed for deterministic cohort assignment. */
+  holdoutSeed?: string;
 }
 
 export interface ProxyEvent {
@@ -947,6 +958,83 @@ function normalizeUsage(raw: unknown): Usage | undefined {
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Derive a stable pre-transform session key for deterministic cohort holdout assignment. */
+async function extractPreHoldoutSessionKey(
+  bodyBytes: Uint8Array,
+  clientSessionId?: string,
+  clientSessionSource?: ClientSessionSource,
+): Promise<string | undefined> {
+  const explicit = clientSessionId?.trim();
+  if (explicit) {
+    const prefix =
+      clientSessionSource === 'fiche-header'
+        ? 'fs:'
+        : clientSessionSource === 'deepseek-harness-header'
+          ? 'ds:'
+          : 'cc:';
+    return sha8(`${prefix}${explicit}`);
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const raw = parsed as Record<string, unknown>;
+    const reqObj =
+      raw.request && typeof raw.request === 'object' && !Array.isArray(raw.request)
+        ? (raw.request as Record<string, unknown>)
+        : raw;
+
+    const texts: string[] = [];
+    const pushContent = (content: unknown): void => {
+      if (typeof content === 'string') {
+        texts.push(content);
+      } else if (Array.isArray(content)) {
+        for (const blk of content) {
+          if (blk && typeof blk === 'object') {
+            const b = blk as Record<string, unknown>;
+            if (typeof b.text === 'string') texts.push(b.text);
+          }
+        }
+      }
+    };
+
+    if (Array.isArray(reqObj.messages)) {
+      for (const m of reqObj.messages) {
+        if (!m || typeof m !== 'object') continue;
+        if ((m as { role?: unknown }).role !== 'user') break;
+        pushContent((m as { content?: unknown }).content);
+      }
+    } else if (Array.isArray(reqObj.contents)) {
+      for (const c of reqObj.contents) {
+        if (!c || typeof c !== 'object') continue;
+        if ((c as { role?: unknown }).role === 'model') break;
+        const parts = (c as { parts?: unknown }).parts;
+        if (Array.isArray(parts)) {
+          for (const p of parts) {
+            if (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string') {
+              texts.push((p as { text: string }).text);
+            }
+          }
+        }
+      }
+    } else if (typeof reqObj.input === 'string') {
+      texts.push(reqObj.input);
+    } else if (Array.isArray(reqObj.input)) {
+      for (const item of reqObj.input) {
+        if (!item || typeof item !== 'object') continue;
+        if ((item as { role?: unknown }).role === 'user') {
+          pushContent((item as { content?: unknown }).content);
+          break;
+        }
+      }
+    }
+    const anchor = texts.join('\n').trim().slice(0, 4096);
+    if (!anchor) return undefined;
+    return sha8(anchor);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Event info for a request forwarded untouched because the transform threw. */
@@ -2728,7 +2816,22 @@ let responseContentType: string | undefined;
           // familyInScope keeps deterministic first-sight text hygiene available for
           // configured model families even when isMisresolvedModelId blocks optical
           // imaging and pricing treats the unpriced id as uncredited / gate-frozen.
-          const killSwitchOff = transformOpts?.compress === false || !hygieneEligible;
+          const holdoutPct = normalizeHoldoutPct(config.holdoutPct);
+          let cohort: Cohort | undefined;
+          let preHoldoutKey: string | undefined;
+          if (holdoutPct > 0 && transformOpts?.compress !== false && hygieneEligible) {
+            preHoldoutKey = await extractPreHoldoutSessionKey(
+              bridgeBody,
+              validatedClientSessionId,
+              validatedClientSessionSource,
+            );
+            cohort = assignSessionCohort(preHoldoutKey, {
+              pct: holdoutPct,
+              seed: config.holdoutSeed,
+            });
+          }
+          const isHoldout = cohort === 'holdout';
+          const killSwitchOff = transformOpts?.compress === false || !hygieneEligible || isHoldout;
           const effectiveOpts = killSwitchOff
             ? { ...transformOpts, compress: false, explicitPromptCacheBreakpoints: allowBreakpoints }
             : imageThisRequest
@@ -2838,7 +2941,22 @@ let responseContentType: string | undefined;
               r.info.baselineProbeStatus = 'failed';
             }
           }
-          if (!r.info.compressed && r.info.reason !== 'mmu_hydrate') {
+          if (cohort !== undefined) {
+            r.info.cohort = cohort;
+            if (preHoldoutKey && !r.info.sessionKey) {
+              r.info.sessionKey = preHoldoutKey;
+            }
+            if (isHoldout) {
+              r.info.compressed = false;
+              r.info.reason = 'holdout_passthrough';
+            }
+          }
+          if (
+            !r.info.compressed &&
+            r.info.reason !== 'mmu_hydrate' &&
+            r.info.reason !== 'holdout_passthrough' &&
+            r.info.reason !== 'transform_budget_exceeded'
+          ) {
             if (requestScope === 'out_of_scope') {
               r.info.reason = 'unsupported_model';
             } else if (requestScope === 'hygiene_only') {

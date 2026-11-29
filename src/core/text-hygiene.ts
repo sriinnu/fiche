@@ -117,6 +117,10 @@ export interface TextHygieneOptions {
   circuitBreakerState?: 'closed' | 'open' | 'half_open';
   /** Internal slot refId hint for Context-MMU density pruning page attribution. */
   refId?: string;
+  /** E7: Optional ms budget for wire hygiene stages (0 = unbounded). */
+  transformBudgetMs?: number;
+  /** Bold A: freeze already-sent/breakpoint-covered prefix blocks (canonicalize once, never mutate). */
+  immutablePrefixHygiene?: boolean;
 }
 
 export interface TextHygieneResult {
@@ -143,6 +147,10 @@ export interface WireHygieneStats {
   readonly blocks: number;
   readonly stages: readonly string[];
   readonly cliffAvoided?: { at: number; multiplier: number; savedUsd: number };
+  /** E7: Per-stage timing breakdown (ms) emitted by runWireTextEngine. */
+  readonly stageMs?: Record<string, number>;
+  /** E7: True when `transformBudgetMs` was exceeded and remaining stages skipped. */
+  readonly budgetExceeded?: boolean;
 }
 
 const MAX_HYGIENE_BLOCK_CHARS = 2 * 1024 * 1024;
@@ -288,6 +296,8 @@ export interface HygieneProvenanceSink {
   textHygieneCharEstimatedTokens?: number;
   hydrationTokens?: number;
   hydrationCharEstimatedTokens?: number;
+  stageMs?: Record<string, number>;
+  transformBudgetExceeded?: boolean;
 }
 
 /**
@@ -310,6 +320,19 @@ export function foldHygieneProvenance(
   info.textHygieneCharEstimatedTokens = nextChar > 0 ? nextChar : undefined;
   info.hydrationTokens = nextHyd > 0 ? nextHyd : undefined;
   info.hydrationCharEstimatedTokens = nextHydChar > 0 ? nextHydChar : undefined;
+  if (stats.stageMs) {
+    const merged: Record<string, number> = info.stageMs ? { ...info.stageMs } : {};
+    for (const [k, v] of Object.entries(stats.stageMs)) {
+      merged[k] =
+        mode === 'add'
+          ? Math.round(((merged[k] ?? 0) + v) * 10) / 10
+          : v;
+    }
+    if (Object.keys(merged).length > 0) info.stageMs = merged;
+  }
+  if (stats.budgetExceeded) {
+    info.transformBudgetExceeded = true;
+  }
 }
 
 function isAsciiWs(c: number): boolean {
@@ -1636,6 +1659,30 @@ function runWireTextEngine(args: {
   let staticBlocks = 0;
   const stages = new Set<string>();
   let cliffAvoided: { at: number; multiplier: number; savedUsd: number } | undefined;
+  const nowMs = (): number =>
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const engineStart = nowMs();
+  const stageMs: Record<string, number> = {};
+  const recordStageTime = (name: string, startMs: number): void => {
+    const elapsed = Math.round(Math.max(0, nowMs() - startMs) * 10) / 10;
+    stageMs[name] = Math.round(((stageMs[name] ?? 0) + elapsed) * 10) / 10;
+  };
+  const budgetMs =
+    typeof effectiveOpts?.transformBudgetMs === 'number' && effectiveOpts.transformBudgetMs > 0
+      ? effectiveOpts.transformBudgetMs
+      : 0;
+  let budgetExceeded = false;
+  const isBudgetExceeded = (): boolean => {
+    if (budgetExceeded) return true;
+    if (budgetMs > 0 && nowMs() - engineStart >= budgetMs) {
+      budgetExceeded = true;
+      return true;
+    }
+    return false;
+  };
+  const immutablePrefix = effectiveOpts?.immutablePrefixHygiene === true;
 
   const sessionKey = effectiveOpts?.sessionKey;
   const mmuActive = Boolean(
@@ -1650,9 +1697,11 @@ function runWireTextEngine(args: {
   const breakerState: 'closed' | 'open' | 'half_open' =
     effectiveOpts?.circuitBreakerState ??
     (sessionKey ? getCacheCircuitBreakerState(sessionKey, healthScope) : 'closed');
+  const tape = getGlobalPrefixTape();
 
   if (effectiveOpts?.deepTextCompact) {
-    if (effectiveOpts.enableSkillLinker !== false && mmuStore && effectiveOpts.firstUserText) {
+    if (!isBudgetExceeded() && effectiveOpts.enableSkillLinker !== false && mmuStore && effectiveOpts.firstUserText) {
+      const tSkill = nowMs();
       for (const sSlot of staticSlots) {
         const raw = sSlot.get();
         const linked = linkSessionSkills({
@@ -1671,9 +1720,11 @@ function runWireTextEngine(args: {
           stages.add('skill_linker');
         }
       }
+      recordStageTime('skill_linker', tSkill);
     }
 
-    if (effectiveOpts.enableTscg !== false) {
+    if (!isBudgetExceeded() && effectiveOpts.enableTscg !== false) {
+      const tTscg = nowMs();
       const schemaRes = compileToolSchemas(tools, wire);
       if (schemaRes.changed) {
         staticSavedChars += schemaRes.savedChars;
@@ -1684,21 +1735,35 @@ function runWireTextEngine(args: {
         if (schemaRes.schemaDagFactored) stages.add('schema_dag');
       }
       for (const sSlot of staticSlots) {
+        if (isBudgetExceeded()) break;
         const raw = sSlot.get();
-        const staticRes = compileSegmentedStaticText(raw);
-        if (staticRes.changed) {
+        const staticKey =
+          raw.length >= 256 && raw.length <= MAX_HYGIENE_BLOCK_CHARS
+            ? `static_tscg\0${raw.length}:${tapeHash64Hex(raw)}`
+            : undefined;
+        let staticRes = staticKey ? tape.getStage2(staticKey) : undefined;
+        if (!staticRes) {
+          const computed = compileSegmentedStaticText(raw);
+          staticRes = {
+            text: computed.text,
+            changed: computed.changed,
+            stages: computed.changed ? ['tscg'] : [],
+          };
+          if (staticKey) tape.setStage2(staticKey, staticRes);
+        }
+        if (staticRes.changed && staticRes.text.length < raw.length) {
+          const savedEst = estimateTokensSavedSourced(raw, staticRes.text);
           sSlot.set(staticRes.text);
-          staticSavedChars += staticRes.savedChars;
-          staticSavedTokens += staticRes.savedTokens;
-          if (staticRes.savedTokensCharEstimated) staticCharEstimatedTokens += staticRes.savedTokens;
+          staticSavedChars += raw.length - staticRes.text.length;
+          staticSavedTokens += savedEst.tokens;
+          if (savedEst.charEstimated) staticCharEstimatedTokens += savedEst.tokens;
           staticBlocks += 1;
           stages.add('tscg');
         }
       }
+      recordStageTime('tscg', tTscg);
     }
   }
-
-  const tape = getGlobalPrefixTape();
   const stage2PolicyKey = [
     effectiveOpts?.enableToon !== false ? '1' : '0',
     effectiveOpts?.aggressiveToon === true ? '1' : '0',
@@ -1717,7 +1782,9 @@ function runWireTextEngine(args: {
   // Frontier-first + monotonic: a block compressed at the frontier seals into session state so it
   // replays bit-identically behind later cache_control breakpoints (zero self-bust), while an
   // unsealed mid-prefix block covered by a live breakpoint only mutates if rewrite payback beats horizon.
+  const tStage2 = nowMs();
   for (let i = 0; i < toolSlots.length; i++) {
+    if (isBudgetExceeded()) break;
     const tSlot = toolSlots[i]!;
     const cur = origToolTexts[i]!;
     const origHash = tapeHash64Hex(cur);
@@ -1725,6 +1792,20 @@ function runWireTextEngine(args: {
     const alreadySealedStage2 = Boolean(sessionKey && hasStage2SealKey(sessionKey, stage2SlotSig));
     if (breakerState === 'open' && !alreadySealedStage2) {
       continue;
+    }
+    if (immutablePrefix && !alreadySealedStage2) {
+      const covered = coveringBreakpointInfo(
+        tSlot.msgIndex,
+        tSlot.blockIndex ?? 0,
+        cacheBreakpoints,
+        msgTotalTokens,
+        totalMessages,
+      ).downstreamTokens > 0;
+      // In Bold A mode, freeze unsealed historical blocks so prefix bytes never shift later.
+      const behindFrontier = totalMessages >= 3 && tSlot.msgIndex < totalMessages - 2;
+      if (covered || behindFrontier) {
+        continue;
+      }
     }
     const allowDensityPrune = effectiveOpts?.enableDensityPrune !== false;
     const memoKey =
@@ -1748,6 +1829,7 @@ function runWireTextEngine(args: {
     if (!cleaned.changed || cleaned.text.length >= cur.length) continue;
     if (
       !alreadySealedStage2 &&
+      !immutablePrefix &&
       (breakerState === 'half_open' || !sessionCold) &&
       stage2RewritePaybackBlocked(
         cur,
@@ -1767,16 +1849,19 @@ function runWireTextEngine(args: {
     if (sessionKey) recordStage2SealKey(sessionKey, stage2SlotSig);
     stage2SavedChars += cur.length - cleaned.text.length;
     for (const s of cleaned.stages) slotStages[i]!.push(s);
+    if (immutablePrefix) slotStages[i]!.push('immutable_prefix');
   }
+  recordStageTime('stage2_clean', tStage2);
 
   // Opt-in Stage 2 cleaning on bulky user payloads (>= 1500 chars, non-code/diff, XML-safe).
   const activeUserSlots =
-    breakerState !== 'open' && effectiveOpts?.cleanUserPayloads === true && userSlots
+    !isBudgetExceeded() && breakerState !== 'open' && effectiveOpts?.cleanUserPayloads === true && userSlots
       ? userSlots
       : [];
   const origUserTexts = activeUserSlots.map((s) => s.getText());
   const userSlotStages: string[][] = activeUserSlots.map(() => []);
   for (let i = 0; i < activeUserSlots.length; i++) {
+    if (isBudgetExceeded()) break;
     const uSlot = activeUserSlots[i]!;
     if (
       breakerState === 'half_open' &&
@@ -1825,11 +1910,13 @@ function runWireTextEngine(args: {
   const lsmTail = effectiveOpts?.lsmEditTailMessages ?? 2;
   const minMsgsForEpochs = lsmActive ? lsmTail + 2 : 6;
   const canRunEpochs =
+    !immutablePrefix &&
     Boolean(effectiveOpts?.deepTextCompact) &&
     effectiveOpts?.enableAcdc !== false &&
     toolSlots.length > 0 &&
     totalMessages > minMsgsForEpochs;
   const canRunMarkov =
+    !immutablePrefix &&
     Boolean(effectiveOpts?.deepTextCompact) &&
     mmuActive &&
     effectiveOpts?.enableAcdc !== false &&
@@ -1937,8 +2024,10 @@ function runWireTextEngine(args: {
     return false;
   };
 
-  if ((canRunEpochs || canRunMarkov) && hasAnyStickyMarkovEpisode(sessionKey)) {
+  if ((canRunEpochs || canRunMarkov) && !isBudgetExceeded() && hasAnyStickyMarkovEpisode(sessionKey)) {
+    const tReplay = nowMs();
     for (let pass = 0; pass < 8; pass++) {
+      if (isBudgetExceeded()) break;
       const passBefore = toolSlots.map((s) => s.getText());
       runStage3b(true);
       runStage3a(true);
@@ -1951,6 +2040,7 @@ function runWireTextEngine(args: {
       }
       if (!passChanged) break;
     }
+    recordStageTime('stage3_epochs', tReplay);
   }
 
   const sealSessionKey =
@@ -1993,9 +2083,17 @@ function runWireTextEngine(args: {
   }
 
   // Fold newly completed Stage 3b episodes FIRST so wave-coalescing informs newly eligible Stage 3a epochs.
-  if (breakerState !== 'open') {
-    runStage3b(false);
-    runStage3a(false);
+  if (breakerState !== 'open' && !isBudgetExceeded()) {
+    if (canRunMarkov) {
+      const tMarkov = nowMs();
+      runStage3b(false);
+      recordStageTime('stage3_markov', tMarkov);
+    }
+    if (canRunEpochs && !isBudgetExceeded()) {
+      const tEpochs = nowMs();
+      runStage3a(false);
+      recordStageTime('stage3_epochs', tEpochs);
+    }
   }
 
   if (sealSessionKey && sealSigs) {
@@ -2025,9 +2123,10 @@ function runWireTextEngine(args: {
   // Stage 4: CASI cross-turn deduplication / delta / FastCDC slice encoding.
   // Never seeds compacted preCompactTexts (whose bodies are gone from the prompt),
   // and replays warm indexed bases via replayIndexedBase (128-cap, independent of seedHashes).
-  const casiEnabled = effectiveOpts?.enableCasi !== false;
+  const casiEnabled = !immutablePrefix && !isBudgetExceeded() && effectiveOpts?.enableCasi !== false;
   let casi: CasiIndex | undefined;
   if (casiEnabled) {
+    const tCasi = nowMs();
     const sortedSeeds =
       seedBlocks && seedBlocks.length > 0
         ? [...seedBlocks].sort((a, b) => a.msgIndex - b.msgIndex)
@@ -2153,6 +2252,7 @@ function runWireTextEngine(args: {
       flushDeferredBases();
       tape.putCasiSnapshot(`${seedPrefixHash}\0${prefixHash}`, casi);
     }
+    recordStageTime('casi', tCasi);
   }
 
   let savedChars = staticSavedChars;
@@ -2200,11 +2300,13 @@ function runWireTextEngine(args: {
   let tailHydrated = false;
   let hydration: SourcedTokenEstimate = { tokens: 0, charEstimated: false };
   if (
+    !isBudgetExceeded() &&
     mmuStore &&
     effectiveOpts?.appendTailHydration &&
     effectiveOpts.liveTailTexts &&
     effectiveOpts.liveTailTexts.length > 0
   ) {
+    const tHyd = nowMs();
     const recentVerbatimTexts: string[] = [];
     for (const tSlot of toolSlots) {
       const t = tSlot.getText();
@@ -2234,9 +2336,17 @@ function runWireTextEngine(args: {
       // (The callback may add a "\n\n" separator: under one token, ignored.)
       hydration = estimateAddedTextTokensSourced(hyd.text);
     }
+    recordStageTime('mmu_hydrate', tHyd);
   }
 
-  if (!changed && !tailHydrated) return emptyWireStats();
+  const stageMsOut = Object.keys(stageMs).length > 0 ? stageMs : undefined;
+  if (!changed && !tailHydrated) {
+    return {
+      ...emptyWireStats(),
+      ...(stageMsOut ? { stageMs: stageMsOut } : {}),
+      ...(budgetExceeded ? { budgetExceeded: true } : {}),
+    };
+  }
   return {
     changed,
     ...(tailHydrated ? { tailHydrated: true } : {}),
@@ -2252,6 +2362,8 @@ function runWireTextEngine(args: {
     blocks,
     stages: [...stages],
     ...(cliffAvoided ? { cliffAvoided } : {}),
+    ...(stageMsOut ? { stageMs: stageMsOut } : {}),
+    ...(budgetExceeded ? { budgetExceeded: true } : {}),
   };
 }
 

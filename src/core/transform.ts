@@ -256,6 +256,10 @@ export interface TransformOptions {
   clientSessionSource?: ClientSessionSource;
   /** Validated Claude Code session UUID (`x-claude-code-session-id` header) for session isolation. */
   claudeCodeSessionId?: string;
+  /** E7: explicit ms budget for hygiene/transform stages (0 = unbounded). */
+  transformBudgetMs?: number;
+  /** Bold A: freeze already-sent/breakpoint-covered prefix blocks (canonicalize once, never mutate). */
+  immutablePrefixHygiene?: boolean;
 }
 
 const DEFAULTS: Required<TransformOptions> = {
@@ -294,6 +298,8 @@ const DEFAULTS: Required<TransformOptions> = {
   clientSessionId: '',
   clientSessionSource: 'fiche-header',
   claudeCodeSessionId: '',
+  transformBudgetMs: 0,
+  immutablePrefixHygiene: false,
 };
 
 /**
@@ -736,6 +742,27 @@ export interface TransformInfo {
   scope?: FicheScope;
   opticalOutcome?: OpticalOutcome;
   hygieneOutcome?: HygieneOutcome;
+  /** Bold B: randomized session holdout assignment when FICHE_HOLDOUT_PCT > 0. */
+  cohort?: 'treatment' | 'holdout';
+  /** E7: per-stage timing breakdown (ms). */
+  stageMs?: Record<string, number>;
+  /** E7: true when `transformBudgetMs` cut short remaining transform work cleanly. */
+  transformBudgetExceeded?: boolean;
+  /** E10: Google inference payload composition & turn-over-turn prefix digest stability. */
+  googleComposition?: {
+    systemChars: number;
+    toolsChars: number;
+    historyChars: number;
+    tailChars: number;
+    inlineImageChars: number;
+    totalChars: number;
+    contentTurns: number;
+    prefixDigest: string;
+    systemDigest: string;
+    toolsDigest: string;
+    prefixStable: boolean | null;
+    firstMutatedSection: 'system' | 'tools' | 'history' | 'none' | null;
+  };
   prefixAttribution?: PrefixAttribution;
   prefixUnknownReason?: PrefixUnknownReason;
   prefixFirstChangeSection?: PrefixSection;
@@ -2711,6 +2738,8 @@ async function runHistoryCollapseAndFinalize(
       aggressiveToon: resolveTextHygieneMode(o.textHygiene) === 'on',
       model: o.model,
       expectedOutputTokens: o.expectedOutputTokens,
+      transformBudgetMs: o.transformBudgetMs,
+      immutablePrefixHygiene: o.immutablePrefixHygiene,
       rawBodyBytes: reqBodyBytes,
       nativeImageBytes: Math.ceil((info.nativeImageBytes ?? 0) * 4 / 3),
       ttlSec: reqTtlSec,
@@ -3094,6 +3123,11 @@ export async function transformRequest(
     return { body, info };
   }
 
+  const nowStageMs = (): number =>
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const tParse = nowStageMs();
   let req: MessagesRequest;
   try {
     req = JSON.parse(new TextDecoder().decode(body));
@@ -3101,6 +3135,7 @@ export async function transformRequest(
     info.reason = `parse_error: ${(e as Error).message}`;
     return { body, info };
   }
+  info.stageMs = { parse: Math.round(Math.max(0, nowStageMs() - tParse) * 10) / 10 };
 
   // Every stage below — image pricing, pin folding, history collapse — reads
   // `m.content` or `m.role` off each element, so a non-object element throws a
@@ -3206,14 +3241,18 @@ export async function transformRequest(
         firstUserText: earlyFirstUser,
         sessionCacheCold: sessionState.cold,
         circuitBreakerState: breakerState,
+        transformBudgetMs: o.transformBudgetMs,
+        immutablePrefixHygiene: o.immutablePrefixHygiene,
         liveTailTexts: (!effectiveImageCompress || hybridTextMmu) ? extractAnthropicLiveTailTexts(req.messages) : undefined,
         appendTailHydration: (!effectiveImageCompress || hybridTextMmu) ? (blk) => appendAnthropicTailHydration(req, blk) : undefined,
       })
     : undefined;
+  if (hygieneStats) {
+    foldHygieneProvenance(info, hygieneStats, 'set');
+  }
   if (hygieneStats?.changed || hygieneStats?.tailHydrated) {
     info.textHygieneSavedChars = hygieneStats.savedChars;
     info.textHygieneSavedTokens = hygieneStats.savedTokens;
-    foldHygieneProvenance(info, hygieneStats, 'set');
     info.textHygieneBlocks = hygieneStats.blocks;
     info.textHygieneStages = [...hygieneStats.stages];
     if (hygieneStats.cliffAvoided) info.cliffAvoided = hygieneStats.cliffAvoided;
@@ -3231,7 +3270,7 @@ export async function transformRequest(
       info.outgoingTextChars = countOutgoingTextChars(req);
       return { body: new TextEncoder().encode(JSON.stringify(req)), info };
     }
-    info.reason = 'image_disabled';
+    info.reason = info.transformBudgetExceeded ? 'transform_budget_exceeded' : 'image_disabled';
     if (pinsRewrote) {
       info.outgoingTextChars = countOutgoingTextChars(req);
       return { body: new TextEncoder().encode(JSON.stringify(req)), info };
