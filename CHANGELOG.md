@@ -4,6 +4,12 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.1
+
+- **Anthropic `1h` Cache Protection (`src/core/transform.ts`, `src/node.ts`)**: Automatically enables `immutablePrefixHygiene` on requests carrying `cache_control: { ttl: '1h' }` (`reqTtlSec === 3600`) so previously sent prefix blocks never mutate and trigger a `2.0×` cache-write rewrite; overridable via `opts.immutablePrefixHygiene` or tri-state `FICHE_HYGIENE_IMMUTABLE`.
+- **Windowed Per-Model Stats (`src/dashboard.ts`, `src/dashboard/types.ts`, `apps/macos-bar/`)**: Emits `by_model_today` and `by_model_7d` alongside `by_model` on `/proxy-stats` and adds a `Today | 7d | All` scope selector on `BY MODEL` in `FicheBar`.
+- **Unified `saved` / `cost` Labels (`apps/macos-bar/`)**: Standardizes on explicit `saved` and `+... cost` labels across `BY MODEL`, `ACTIVE SESSION`, and `DAILY (14D)` in `FicheBar`, fixing the 14D chart hover sign inversion and adding `↑` / `↓` axis arrows.
+
 ## 0.21.0
 
 - **Honesty Accounting, Cache Preservation & Fail-Open Safety (`src/core/{proxy,transform,session-state,openai,google,baseline,text-hygiene}.ts`, `src/{dashboard,sessions,turn-report}.ts`)**:

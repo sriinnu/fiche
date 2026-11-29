@@ -105,6 +105,8 @@ export interface StatsPayload {
   allowed_models?: string[];
   enabled_providers?: string[];
   by_model?: Record<string, ModelStatsPayload>;
+  by_model_today?: Record<string, ModelStatsPayload>;
+  by_model_7d?: Record<string, ModelStatsPayload>;
   today?: DailySavingsPoint;
   daily?: DailySavingsPoint[];
   render_cache?: {

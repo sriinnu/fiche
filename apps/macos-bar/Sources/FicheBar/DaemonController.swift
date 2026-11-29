@@ -167,6 +167,7 @@ final class DaemonController: ObservableObject {
     @Published var selectedTab: PopoverTab = .activity
     @Published var heroScope: HeroScope = .lifetime
     @Published var dailyMetric: DailyChartMetric = .tokens
+    @Published var modelStatsScope: ModelStatsScope = .sevenDays
 
     // Live daemon state
     @Published private(set) var phase: DaemonPhase = .stopped
@@ -620,7 +621,7 @@ final class DaemonController: ObservableObject {
     }
 
     var sortedByModelStats: [(model: String, stats: ModelStats)] {
-        stats?.byModel
+        stats?.models(for: modelStatsScope)
             .map { (model: $0.key, stats: $0.value) }
             .sorted { lhs, rhs in
                 if lhs.stats.savedInputTokens != rhs.stats.savedInputTokens {

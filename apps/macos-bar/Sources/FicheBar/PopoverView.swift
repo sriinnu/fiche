@@ -1215,17 +1215,57 @@ struct PopoverView: View {
                 )
             }
 
-            SectionHeader(
-                title: "By Model",
-                trailing: modelRows.isEmpty ? nil : "\(modelRows.count)"
-            )
+            HStack(spacing: 8) {
+                SectionHeader(
+                    title: "By Model",
+                    trailing: modelRows.isEmpty ? nil : "\(modelRows.count)"
+                )
+                Spacer()
+                HStack(spacing: 2) {
+                    ForEach(ModelStatsScope.allCases) { scope in
+                        let active = controller.modelStatsScope == scope
+                        Button {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+                                controller.modelStatsScope = scope
+                            }
+                        } label: {
+                            Text(scope.rawValue)
+                                .font(.system(size: 9, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background {
+                                    if active {
+                                        RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                            .fill(theme.controlPill)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                                    .strokeBorder(theme.hairline, lineWidth: 0.5)
+                                            )
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? [.isSelected] : [])
+                    }
+                }
+                .padding(1.5)
+                .background(
+                    theme.controlRail,
+                    in: RoundedRectangle(cornerRadius: max(3.5, theme.badgeRadius + 1), style: .continuous)
+                )
+                .padding(.trailing, 14)
+                .padding(.top, 6)
+            }
 
             Band {
                 if modelRows.isEmpty {
                     Text(
                         controller.phase == .stopped
                             ? "Start the daemon to inspect live model savings."
-                            : "No per-model traffic recorded yet."
+                            : (controller.modelStatsScope == .all
+                                ? "No per-model traffic recorded yet."
+                                : "No per-model traffic recorded in \(controller.modelStatsScope.rawValue) yet.")
                     )
                     .font(.subheadline)
                     .foregroundStyle(theme.secondaryText)
@@ -1262,7 +1302,11 @@ struct PopoverView: View {
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 1) {
-                            Text("\(Fmt.signedTokenDelta(Double(session.savedTokens))) raw")
+                            Text(
+                                abs(session.savedTokens) >= 1
+                                    ? "\(session.savedTokens >= 0 ? Fmt.tokens(Double(session.savedTokens)) + " raw saved" : "+" + Fmt.tokens(Double(-session.savedTokens)) + " raw cost")"
+                                    : "0 raw"
+                            )
                                 .font(.subheadline.weight(.semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(
@@ -1270,7 +1314,7 @@ struct PopoverView: View {
                                         ? theme.live
                                         : (session.savedTokens < 0 ? lossColor(theme: theme) : theme.secondaryText)
                                 )
-                            Text(session.savedUsd < 0 ? "\(Fmt.usd(abs(session.savedUsd))) cost" : Fmt.usd(session.savedUsd))
+                            Text(Fmt.savingsUsd(session.savedUsd))
                                 .font(.caption)
                                 .foregroundStyle(session.savedUsd < 0 ? lossColor(theme: theme) : theme.secondaryText)
                                 .monospacedDigit()
@@ -1411,17 +1455,17 @@ struct PopoverView: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     HStack(spacing: 4) {
                         if stats.savedPct >= 0.5 {
-                            Text("-\(Fmt.pct(stats.savedPct))")
+                            Text(Fmt.savingsPct(stats.savedPct))
                                 .font(.subheadline.weight(.semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(theme.live)
                         } else if stats.savedPct <= -0.5 {
-                            Text(Fmt.signedPctDelta(stats.savedPct))
+                            Text(Fmt.savingsPct(stats.savedPct))
                                 .font(.subheadline.weight(.semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(lossColor(theme: theme))
                         } else if abs(stats.savedInputTokens) >= 0.5 {
-                            Text(Fmt.signedTokenDelta(stats.savedInputTokens))
+                            Text(Fmt.savingsTokens(stats.savedInputTokens))
                                 .font(.subheadline.weight(.semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(stats.savedInputTokens > 0 ? theme.live : lossColor(theme: theme))
@@ -1441,14 +1485,11 @@ struct PopoverView: View {
                             }
                             return "unpriced"
                         }
-                        if stats.savedUsd < 0 {
-                            return "\(Fmt.usd(abs(stats.savedUsd))) cost"
-                        }
-                        return Fmt.usd(stats.savedUsd)
+                        return Fmt.savingsUsd(stats.savedUsd)
                     }()
                     Text(
                         abs(stats.savedInputTokens) >= 0.5
-                            ? "\(Fmt.signedTokenDelta(stats.savedInputTokens)) wtd · \(modelUsdText)"
+                            ? "\(Fmt.savingsTokens(stats.savedInputTokens)) wtd · \(modelUsdText)"
                             : modelUsdText
                     )
                     .font(.caption)
@@ -3625,8 +3666,8 @@ private struct DailySavingsChartView: View {
             HStack(alignment: .top, spacing: 6) {
                 if let pt = hoveredPoint {
                     let ptNeg = (metric == .usd ? pt.savedUsd : pt.savedTokens) < 0
-                    let ptUsd = pt.savedUsd < 0 ? "\(Fmt.usd(abs(pt.savedUsd))) cost" : Fmt.usd(pt.savedUsd)
-                    Text("\(pt.shortDateLabel) · \(Fmt.signedTokenDelta(pt.savedTokens)) wtd (\(Fmt.tokens(pt.rawSavedTokens)) raw) · \(ptUsd)")
+                    let ptUsd = Fmt.savingsUsd(pt.savedUsd)
+                    Text("\(pt.shortDateLabel) · \(Fmt.savingsTokens(pt.savedTokens)) wtd (\(Fmt.tokens(pt.rawSavedTokens)) raw) · \(ptUsd)")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(ptNeg ? negColor : theme.primaryText)
                         .monospacedDigit()
@@ -3634,11 +3675,11 @@ private struct DailySavingsChartView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else if hasAnyData {
                     let totalNeg = (metric == .usd ? totalUsd : totalWtd) < 0
-                    let usdText = totalUsd < 0 ? "\(Fmt.usd(abs(totalUsd))) cost" : Fmt.usd(totalUsd)
+                    let usdText = Fmt.savingsUsd(totalUsd)
                     Text(
                         totalRaw > 0
-                            ? "14d: \(Fmt.tokens(totalWtd)) wtd · \(Fmt.tokens(totalRaw)) raw · \(usdText)"
-                            : "14d: \(Fmt.tokens(totalWtd)) wtd · \(usdText)"
+                            ? "14d: \(Fmt.savingsTokens(totalWtd)) · \(Fmt.tokens(totalRaw)) raw · \(usdText)"
+                            : "14d: \(Fmt.savingsTokens(totalWtd)) · \(usdText)"
                     )
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(totalNeg ? negColor : theme.secondaryText)
@@ -3810,7 +3851,8 @@ private struct DailySavingsChartView: View {
                     let zeroLabelY = max(scalePos > 0 ? 11 : 0, min(plotH - 18, posZoneH - 5.5))
                     ZStack(alignment: .topTrailing) {
                         if scalePos > 0 {
-                            Text(metric == .usd ? Fmt.usd(scalePos) : Fmt.tokens(scalePos))
+                            Text("↑\(metric == .usd ? Fmt.usd(scalePos) : Fmt.tokens(scalePos))")
+                                .foregroundStyle(theme.live)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -3819,7 +3861,7 @@ private struct DailySavingsChartView: View {
                             .offset(y: zeroLabelY)
                         VStack {
                             Spacer(minLength: 0)
-                            Text(metric == .usd ? Fmt.usd(-scaleNeg) : Fmt.tokens(-scaleNeg))
+                            Text("↓\(metric == .usd ? Fmt.usd(scaleNeg) : Fmt.tokens(scaleNeg))")
                                 .foregroundStyle(negColor)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
@@ -3829,7 +3871,7 @@ private struct DailySavingsChartView: View {
                     .font(.system(size: 8.5, design: .monospaced))
                     .foregroundStyle(theme.tertiaryText)
                     .monospacedDigit()
-                    .frame(width: 44, height: plotH, alignment: .topTrailing)
+                    .frame(width: 52, height: plotH, alignment: .topTrailing)
                 }
 
                 HStack {

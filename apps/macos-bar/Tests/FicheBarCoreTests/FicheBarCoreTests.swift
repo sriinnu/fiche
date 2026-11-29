@@ -144,4 +144,36 @@ final class FicheBarCoreTests: XCTestCase {
         XCTAssertEqual(decoded.imagingHealth.first?.state, "rejected")
         XCTAssertFalse(decoded.allRequestsUnpriced)
     }
+
+    func testProxyStatsDecodesWindowedModelScopesAndSavingsFormatters() throws {
+        let json = """
+        {
+          "requests": 10,
+          "compressed_requests": 8,
+          "by_model": {
+            "claude-opus-5-5": { "requests": 10, "compressed": 8, "saved_tokens": -20000, "saved_pct": -50.0, "saved_usd": -1.25 },
+            "gemini-4-hydrogen-high": { "requests": 4, "compressed": 4, "saved_tokens": 12000, "saved_pct": 25.0, "saved_usd": 0.45 }
+          },
+          "by_model_7d": {
+            "gemini-4-hydrogen-high": { "requests": 4, "compressed": 4, "saved_tokens": 12000, "saved_pct": 25.0, "saved_usd": 0.45 }
+          },
+          "by_model_today": {
+            "gemini-4-hydrogen-high": { "requests": 1, "compressed": 1, "saved_tokens": 3000, "saved_pct": 20.0, "saved_usd": 0.12 }
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ProxyStatsResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.models(for: .all).count, 2)
+        XCTAssertEqual(decoded.models(for: .sevenDays).count, 1)
+        XCTAssertEqual(decoded.models(for: .today)["gemini-4-hydrogen-high"]?.requests, 1)
+
+        XCTAssertEqual(Fmt.savingsTokens(12_000), "12.0K saved")
+        XCTAssertEqual(Fmt.savingsTokens(-20_400), "+20.4K cost")
+        XCTAssertEqual(Fmt.savingsTokens(0), "0")
+        XCTAssertEqual(Fmt.savingsPct(25), "25% saved")
+        XCTAssertEqual(Fmt.savingsPct(-122), "+122% cost")
+        XCTAssertEqual(Fmt.savingsUsd(0.45), "$0.45 saved")
+        XCTAssertEqual(Fmt.savingsUsd(-81.6), "$81.60 cost")
+        XCTAssertEqual(Fmt.savingsUsd(-123.4), "$123.4 cost")
+    }
 }
