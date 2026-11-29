@@ -372,6 +372,14 @@ public struct ImagingHealthItem: Decodable, Sendable, Equatable {
     }
 }
 
+public enum ModelStatsScope: String, CaseIterable, Identifiable, Sendable {
+    case today = "Today"
+    case sevenDays = "7d"
+    case all = "All"
+
+    public var id: String { rawValue }
+}
+
 public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
     public let requests: Int
     public let compressedRequests: Int
@@ -394,8 +402,21 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
     public let hydrationTokens: Int
     public let allowedModels: [String]?
     public let byModel: [String: ModelStats]
+    public let byModelToday: [String: ModelStats]?
+    public let byModel7d: [String: ModelStats]?
     public let today: DailySavingsPoint?
     public let daily: [DailySavingsPoint]
+
+    public func models(for scope: ModelStatsScope) -> [String: ModelStats] {
+        switch scope {
+        case .today:
+            return byModelToday ?? byModel
+        case .sevenDays:
+            return byModel7d ?? byModel
+        case .all:
+            return byModel
+        }
+    }
 
     public var allRequestsUnpriced: Bool {
         guard let pa = pricingAssumptions else { return false }
@@ -429,6 +450,10 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
         self.byModel = (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("by_model")))
             ?? (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("byModel")))
             ?? [:]
+        self.byModelToday = (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("by_model_today")))
+            ?? (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("byModelToday")))
+        self.byModel7d = (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("by_model_7d")))
+            ?? (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("byModel7d")))
         self.today = try? c.decodeIfPresent(DailySavingsPoint.self, forKey: DynamicCodingKey("today"))
         self.daily = (try? c.decodeIfPresent([DailySavingsPoint].self, forKey: DynamicCodingKey("daily"))) ?? []
     }
@@ -1118,6 +1143,27 @@ public enum Fmt {
         guard raw.isFinite, abs(raw) >= 0.5 else { return "0%" }
         let mag = pct(abs(raw))
         return raw > 0 ? "-\(mag)" : "+\(mag)"
+    }
+
+    /// Unambiguous token delta (`"1.2K saved"` when >0, `"+1.2K cost"` when <0).
+    public static func savingsTokens(_ saved: Double) -> String {
+        guard saved.isFinite, abs(saved) >= 0.5 else { return "0" }
+        let mag = tokens(abs(saved))
+        return saved > 0 ? "\(mag) saved" : "+\(mag) cost"
+    }
+
+    /// Unambiguous percentage delta (`"45% saved"` when >0, `"+12% cost"` when <0).
+    public static func savingsPct(_ savedPct: Double) -> String {
+        guard savedPct.isFinite, abs(savedPct) >= 0.5 else { return "0%" }
+        let mag = pct(abs(savedPct))
+        return savedPct > 0 ? "\(mag) saved" : "+\(mag) cost"
+    }
+
+    /// Unambiguous dollar delta (`"$1.20 saved"` when >0, `"$1.20 cost"` when <0).
+    public static func savingsUsd(_ savedUsd: Double) -> String {
+        guard savedUsd.isFinite, savedUsd != 0 else { return "$0.00" }
+        let mag = usd(abs(savedUsd))
+        return savedUsd > 0 ? "\(mag) saved" : "\(mag) cost"
     }
 
     public static func usd(_ raw: Double) -> String {

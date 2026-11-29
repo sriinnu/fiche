@@ -3759,13 +3759,16 @@ async function main(): Promise<void> {
         Number.isFinite(parsedBudgetMs) && parsedBudgetMs > 0
           ? { transformBudgetMs: parsedBudgetMs }
           : {};
-      const immutablePrefixHygiene = /^(1|true|yes|on)$/i.test(
-        (readBrandEnv('HYGIENE_IMMUTABLE') ?? '').trim(),
-      );
+      const rawImmutable = (readBrandEnv('HYGIENE_IMMUTABLE') ?? '').trim();
+      const immutableOpt = /^(1|true|yes|on)$/i.test(rawImmutable)
+        ? { immutablePrefixHygiene: true }
+        : /^(0|false|no|off)$/i.test(rawImmutable)
+          ? { immutablePrefixHygiene: false }
+          : {};
       return {
         ...horizonOpt,
         ...budgetOpt,
-        ...(immutablePrefixHygiene ? { immutablePrefixHygiene: true } : {}),
+        ...immutableOpt,
         ...(hasDisabledStage ? { stageToggles: toggles } : {}),
         ...(trustAdjacentToolRounds !== undefined ? { separateAdjacentToolPairs: trustAdjacentToolRounds } : {}),
       };

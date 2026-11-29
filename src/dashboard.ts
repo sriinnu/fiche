@@ -157,6 +157,9 @@ interface DailyBucket {
   pricedBaselineInputWeighted: number;
   pricedActualInputWeighted: number;
   pricedSavedUsd: number;
+  usdPricedRequests: number;
+  usdUnpricedRequests: number;
+  cliffAvoidedEvents: number;
   cliffSavedUsd: number;
 }
 
@@ -174,6 +177,9 @@ function emptyDailyBucket(): DailyBucket {
     pricedBaselineInputWeighted: 0,
     pricedActualInputWeighted: 0,
     pricedSavedUsd: 0,
+    usdPricedRequests: 0,
+    usdUnpricedRequests: 0,
+    cliffAvoidedEvents: 0,
     cliffSavedUsd: 0,
   };
 }
@@ -1110,6 +1116,7 @@ export class DashboardState {
     if (cliffAvoided) {
       totals.cliffAvoidedEvents += 1;
       totals.cliffSavedUsd += cliffUsd;
+      daily.cliffAvoidedEvents += 1;
       daily.cliffSavedUsd += cliffUsd;
     }
 
@@ -1145,8 +1152,10 @@ export class DashboardState {
           totals.pricedSavedUsd += effectiveRowUsd;
           totals.usdPricedRequests += 1;
           daily.pricedSavedUsd += effectiveRowUsd;
+          daily.usdPricedRequests += 1;
         } else {
           totals.usdUnpricedRequests += 1;
+          daily.usdUnpricedRequests += 1;
         }
         recordedUsdDisposition = true;
       }
@@ -1154,6 +1163,7 @@ export class DashboardState {
 
     if (haveUsage && !priced && !recordedUsdDisposition) {
       totals.usdUnpricedRequests += 1;
+      daily.usdUnpricedRequests += 1;
     }
 
     if (haveUsage && dollarEligible && priced) {
@@ -2399,6 +2409,109 @@ export class DashboardState {
       });
     }
 
+    type ModelStatsWithPricing = ModelStatsPayload & {
+      priced: boolean;
+      price_source: PriceSource;
+      usd_priced_requests: number;
+      usd_unpriced_requests: number;
+      hydration_tokens: number;
+    };
+    type ModelAccumSource = {
+      requests: number;
+      compressed: number;
+      imaged: number;
+      textCompressed: number;
+      baselineInputWeighted: number;
+      actualInputWeighted: number;
+      rawSavedTokens: number;
+      pricedBaselineInputWeighted: number;
+      pricedActualInputWeighted: number;
+      pricedSavedUsd: number;
+      cliffAvoidedEvents: number;
+      cliffSavedUsd: number;
+      usdPricedRequests: number;
+      usdUnpricedRequests: number;
+      hydrationTokens: number;
+    };
+    const mergeModelStatsRow = (
+      target: Record<string, ModelStatsWithPricing>,
+      key: string,
+      src: ModelAccumSource,
+    ): void => {
+      const rowBaseline = Math.round(src.baselineInputWeighted);
+      const rowActual = Math.round(src.actualInputWeighted);
+      const rowSavedTokens = Math.round(src.baselineInputWeighted - src.actualInputWeighted);
+      const rowRawSaved = Math.round(src.rawSavedTokens);
+      const rowSavedUsd = round4(
+        priceMode() === 'kosha'
+          ? src.pricedSavedUsd
+          : ((src.pricedBaselineInputWeighted - src.pricedActualInputWeighted) * ASSUMED_INPUT_USD_PER_MTOK) / 1e6,
+      );
+      const prev = target[key];
+      if (prev) {
+        const nextBaseline = prev.baseline_input_weighted + rowBaseline;
+        const nextSaved = prev.saved_tokens + rowSavedTokens;
+        const nextUsdPriced = prev.usd_priced_requests + src.usdPricedRequests;
+        const nextUsdUnpriced = prev.usd_unpriced_requests + src.usdUnpricedRequests;
+        target[key] = {
+          requests: prev.requests + src.requests,
+          compressed: prev.compressed + src.compressed,
+          imaged: prev.imaged + src.imaged,
+          text_compressed: prev.text_compressed + src.textCompressed,
+          baseline_input_weighted: nextBaseline,
+          actual_input_weighted: prev.actual_input_weighted + rowActual,
+          saved_tokens: nextSaved,
+          raw_saved_tokens: prev.raw_saved_tokens + rowRawSaved,
+          saved_pct: nextBaseline > 0 ? Math.round((nextSaved / nextBaseline) * 1000) / 10 : 0,
+          saved_usd: round4(prev.saved_usd + rowSavedUsd),
+          cliff_avoided_events: prev.cliff_avoided_events + src.cliffAvoidedEvents,
+          cliff_saved_usd: round4(prev.cliff_saved_usd + src.cliffSavedUsd),
+          priced: isPricedModel(key) && (nextUsdUnpriced === 0 || nextUsdPriced > 0),
+          price_source: priceSourceFor(key),
+          usd_priced_requests: nextUsdPriced,
+          usd_unpriced_requests: nextUsdUnpriced,
+          hydration_tokens: prev.hydration_tokens + src.hydrationTokens,
+        };
+      } else {
+        target[key] = {
+          requests: src.requests,
+          compressed: src.compressed,
+          imaged: src.imaged,
+          text_compressed: src.textCompressed,
+          baseline_input_weighted: rowBaseline,
+          actual_input_weighted: rowActual,
+          saved_tokens: rowSavedTokens,
+          raw_saved_tokens: rowRawSaved,
+          saved_pct: rowBaseline > 0 ? Math.round((rowSavedTokens / rowBaseline) * 1000) / 10 : 0,
+          saved_usd: rowSavedUsd,
+          cliff_avoided_events: src.cliffAvoidedEvents,
+          cliff_saved_usd: round4(src.cliffSavedUsd),
+          priced: isPricedModel(key) && (src.usdUnpricedRequests === 0 || src.usdPricedRequests > 0),
+          price_source: priceSourceFor(key),
+          usd_priced_requests: src.usdPricedRequests,
+          usd_unpriced_requests: src.usdUnpricedRequests,
+          hydration_tokens: src.hydrationTokens,
+        };
+      }
+    };
+    const buildWindowedByModel = (dayCount: number): Record<string, ModelStatsWithPricing> => {
+      const windowed: Record<string, ModelStatsWithPricing> = {};
+      for (let offset = dayCount - 1; offset >= 0; offset--) {
+        const d = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate() - offset);
+        const dateKey = localDateKey(d.getTime());
+        const byModelMap = this.dailyByDateModel.get(dateKey);
+        if (!byModelMap) continue;
+        const dayOtherSupported = this.dailyOtherSupported.get(dateKey) === true;
+        for (const [model, b] of byModelMap) {
+          if (!this.isModelIncludedInStats(model, b.textHygieneSavedTokens, dayOtherSupported)) {
+            continue;
+          }
+          mergeModelStatsRow(windowed, model || 'unknown', b);
+        }
+      }
+      return windowed;
+    };
+
     const uptimeSec = nowMs / 1000 - totals.startedAt;
     const payload = {
       requests: totals.requests,
@@ -2484,77 +2597,33 @@ export class DashboardState {
       allowed_models: getAllowedModelBases(),
       enabled_providers: getEnabledProviders(),
       by_model: (() => {
-        type ModelStatsWithPricing = ModelStatsPayload & {
-          priced: boolean;
-          price_source: PriceSource;
-          usd_priced_requests: number;
-          usd_unpriced_requests: number;
-          hydration_tokens: number;
-        };
         const byModel: Record<string, ModelStatsWithPricing> = {};
         for (const [model, t] of this.totalsByModel) {
           if (!this.isModelIncludedInStats(model, t.textHygieneSavedTokens, this.otherHasSupportedModel)) {
             continue;
           }
-          const key = model || 'unknown';
-          const baseline = Math.round(t.baselineInputWeighted);
-          const actual = Math.round(t.actualInputWeighted);
-          const savedTokens = Math.round(t.baselineInputWeighted - t.actualInputWeighted);
-          const rawSaved = Math.round(t.rawSavedTokens);
-          const savedUsd = round4(
-            priceMode() === 'kosha'
-              ? t.pricedSavedUsd
-              : ((t.pricedBaselineInputWeighted - t.pricedActualInputWeighted) * ASSUMED_INPUT_USD_PER_MTOK) / 1e6,
-          );
-          const prev = byModel[key];
-          if (prev) {
-            const nextBaseline = prev.baseline_input_weighted + baseline;
-            const nextSaved = prev.saved_tokens + savedTokens;
-            const nextUsdPriced = prev.usd_priced_requests + t.usdPricedRequests;
-            const nextUsdUnpriced = prev.usd_unpriced_requests + t.usdUnpricedRequests;
-            byModel[key] = {
-              requests: prev.requests + t.requests,
-              compressed: prev.compressed + t.compressedRequests,
-              imaged: prev.imaged + t.imagedRequests,
-              text_compressed: prev.text_compressed + t.textCompressedRequests,
-              baseline_input_weighted: nextBaseline,
-              actual_input_weighted: prev.actual_input_weighted + actual,
-              saved_tokens: nextSaved,
-              raw_saved_tokens: prev.raw_saved_tokens + rawSaved,
-              saved_pct: nextBaseline > 0 ? Math.round((nextSaved / nextBaseline) * 1000) / 10 : 0,
-              saved_usd: round4(prev.saved_usd + savedUsd),
-              cliff_avoided_events: prev.cliff_avoided_events + t.cliffAvoidedEvents,
-              cliff_saved_usd: round4(prev.cliff_saved_usd + t.cliffSavedUsd),
-              priced: isPricedModel(key) && (nextUsdUnpriced === 0 || nextUsdPriced > 0),
-              price_source: priceSourceFor(key),
-              usd_priced_requests: nextUsdPriced,
-              usd_unpriced_requests: nextUsdUnpriced,
-              hydration_tokens: prev.hydration_tokens + t.hydrationTokens,
-            };
-          } else {
-            byModel[key] = {
-              requests: t.requests,
-              compressed: t.compressedRequests,
-              imaged: t.imagedRequests,
-              text_compressed: t.textCompressedRequests,
-              baseline_input_weighted: baseline,
-              actual_input_weighted: actual,
-              saved_tokens: savedTokens,
-              raw_saved_tokens: rawSaved,
-              saved_pct: baseline > 0 ? Math.round((savedTokens / baseline) * 1000) / 10 : 0,
-              saved_usd: savedUsd,
-              cliff_avoided_events: t.cliffAvoidedEvents,
-              cliff_saved_usd: round4(t.cliffSavedUsd),
-              priced: isPricedModel(key) && (t.usdUnpricedRequests === 0 || t.usdPricedRequests > 0),
-              price_source: priceSourceFor(key),
-              usd_priced_requests: t.usdPricedRequests,
-              usd_unpriced_requests: t.usdUnpricedRequests,
-              hydration_tokens: t.hydrationTokens,
-            };
-          }
+          mergeModelStatsRow(byModel, model || 'unknown', {
+            requests: t.requests,
+            compressed: t.compressedRequests,
+            imaged: t.imagedRequests,
+            textCompressed: t.textCompressedRequests,
+            baselineInputWeighted: t.baselineInputWeighted,
+            actualInputWeighted: t.actualInputWeighted,
+            rawSavedTokens: t.rawSavedTokens,
+            pricedBaselineInputWeighted: t.pricedBaselineInputWeighted,
+            pricedActualInputWeighted: t.pricedActualInputWeighted,
+            pricedSavedUsd: t.pricedSavedUsd,
+            cliffAvoidedEvents: t.cliffAvoidedEvents,
+            cliffSavedUsd: t.cliffSavedUsd,
+            usdPricedRequests: t.usdPricedRequests,
+            usdUnpricedRequests: t.usdUnpricedRequests,
+            hydrationTokens: t.hydrationTokens,
+          });
         }
         return byModel;
       })(),
+      by_model_today: buildWindowedByModel(1),
+      by_model_7d: buildWindowedByModel(7),
       today: daily[daily.length - 1],
       daily,
       // Rendered-page cache — a live process gauge, not a fold over the event

@@ -2739,7 +2739,10 @@ async function runHistoryCollapseAndFinalize(
       model: o.model,
       expectedOutputTokens: o.expectedOutputTokens,
       transformBudgetMs: o.transformBudgetMs,
-      immutablePrefixHygiene: o.immutablePrefixHygiene,
+      immutablePrefixHygiene:
+        opts.immutablePrefixHygiene !== undefined
+          ? opts.immutablePrefixHygiene
+          : reqTtlSec === 3600,
       rawBodyBytes: reqBodyBytes,
       nativeImageBytes: Math.ceil((info.nativeImageBytes ?? 0) * 4 / 3),
       ttlSec: reqTtlSec,
@@ -3148,6 +3151,12 @@ export async function transformRequest(
     return { body, info };
   }
   const reqTtlSec = requestCacheTtlSec(req);
+  // Protect Anthropic 1h prompt caches by default against mid-prefix mutations
+  // (where a rewrite costs 2.0x vs 0.1x cache read) unless explicitly overridden.
+  const effectiveImmutablePrefixHygiene =
+    opts.immutablePrefixHygiene !== undefined
+      ? opts.immutablePrefixHygiene
+      : reqTtlSec === 3600;
   const reqPromptTokensEst = Math.ceil(body.byteLength / Math.max(1, o.charsPerToken));
 
   // Price the caller's OWN images before we rewrite anything: they occupy the
@@ -3242,7 +3251,7 @@ export async function transformRequest(
         sessionCacheCold: sessionState.cold,
         circuitBreakerState: breakerState,
         transformBudgetMs: o.transformBudgetMs,
-        immutablePrefixHygiene: o.immutablePrefixHygiene,
+        immutablePrefixHygiene: effectiveImmutablePrefixHygiene,
         liveTailTexts: (!effectiveImageCompress || hybridTextMmu) ? extractAnthropicLiveTailTexts(req.messages) : undefined,
         appendTailHydration: (!effectiveImageCompress || hybridTextMmu) ? (blk) => appendAnthropicTailHydration(req, blk) : undefined,
       })
