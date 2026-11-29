@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import FicheBarCore
 import SwiftUI
 
 @MainActor
@@ -273,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             try? data.write(to: outURL)
         }
 
-        let aboutView = AboutPanelView(daemonVersion: "0.20.1").themed(Theme.of(.editorial))
+        let aboutView = AboutPanelView(daemonVersion: FicheAppVersion.shortVersion()).themed(Theme.of(.editorial))
         if let aboutData = renderRetinaPNG(
             rootView: aboutView,
             width: 320,

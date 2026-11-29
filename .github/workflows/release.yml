@@ -151,7 +151,8 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          CFBundleShortVersionString="${VERSION}" CFBundleVersion="${GITHUB_RUN_NUMBER:-6}" ./apps/macos-bar/bundle.sh --unsigned --no-install
+          COMPUTED_BUILD="${GITHUB_RUN_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || cat apps/macos-bar/BUILD_NUMBER)}"
+          CFBundleShortVersionString="${VERSION}" CFBundleVersion="${COMPUTED_BUILD}" ./apps/macos-bar/bundle.sh --unsigned --no-install
           APP_PATH="apps/macos-bar/build.noindex/FicheBar.app"
           test -x "${APP_PATH}/Contents/MacOS/FicheBar"
           mkdir -p "${RUNNER_TEMP}/unsigned"

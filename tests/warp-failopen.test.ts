@@ -112,7 +112,7 @@ describe('fiche warp daemon-down bypass & mid-session fail-open', () => {
     expect(receivedBody).toBe(payload);
   });
 
-  it('launches child directly unwrapped without proxy/CA env when local daemon is stopped', async () => {
+  it('launches child wrapped with fail-open when local daemon is stopped, unless --allow-unwrapped-fallback is passed', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fiche-warp-home-'));
     const closedPort = await freePort();
     cleanups.push(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
@@ -133,11 +133,43 @@ describe('fiche warp daemon-down bypass & mid-session fail-open', () => {
     delete childEnv.REQUESTS_CA_BUNDLE;
 
     const childScript = 'console.log(JSON.stringify({ bypass: process.env.FICHE_BYPASS ?? null, httpsProxy: process.env.HTTPS_PROXY ?? null, sslCertFile: process.env.SSL_CERT_FILE ?? null, nodeExtraCa: process.env.NODE_EXTRA_CA_CERTS ?? null }))';
-    const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+    const runWarp = (extraArgs: string[]) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [distNodeJs, 'warp', ...extraArgs, '--', process.execPath, '-e', childScript],
+          { cwd: repoRoot, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d: Buffer) => { stdout += d.toString('utf8'); });
+        child.stderr.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+        child.on('error', reject);
+        child.on('exit', (code) => resolve({ code: code ?? -1, stdout, stderr }));
+      });
+
+    // 1. Default P7 behavior: always wrap even if daemon is down so mid-session daemon start is captured.
+    const wrapped = await runWarp([]);
+    expect(wrapped.code).toBe(0);
+    expect(wrapped.stderr).toContain(`daemon on 127.0.0.1:${closedPort} is not running`);
+    expect(wrapped.stderr).toContain('wrapped anyway');
+    const wrappedEnv = JSON.parse(wrapped.stdout.trim()) as {
+      httpsProxy: string | null;
+      sslCertFile: string | null;
+      nodeExtraCa: string | null;
+    };
+    expect(wrappedEnv.httpsProxy).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(wrappedEnv.sslCertFile).toBeTruthy();
+    expect(wrappedEnv.nodeExtraCa).toBeTruthy();
+
+    // 2. Explicit opt-out: `--allow-unwrapped-fallback` restores unwrapped direct execution.
+    const tmpUnwrappedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fiche-warp-unwrapped-'));
+    cleanups.push(() => fs.rmSync(tmpUnwrappedHome, { recursive: true, force: true }));
+    const unwrapped = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(
         process.execPath,
-        [distNodeJs, 'warp', '--', process.execPath, '-e', childScript],
-        { cwd: repoRoot, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+        [distNodeJs, 'warp', '--allow-unwrapped-fallback', '--', process.execPath, '-e', childScript],
+        { cwd: repoRoot, env: { ...childEnv, HOME: tmpUnwrappedHome }, stdio: ['ignore', 'pipe', 'pipe'] },
       );
       let stdout = '';
       let stderr = '';
@@ -146,17 +178,15 @@ describe('fiche warp daemon-down bypass & mid-session fail-open', () => {
       child.on('error', reject);
       child.on('exit', (code) => resolve({ code: code ?? -1, stdout, stderr }));
     });
-
-    expect(result.code).toBe(0);
-    expect(result.stderr).toContain(`daemon on 127.0.0.1:${closedPort} is not running`);
-    expect(result.stderr).toContain('directly (unwrapped)');
-    expect(JSON.parse(result.stdout.trim())).toEqual({
+    expect(unwrapped.code).toBe(0);
+    expect(unwrapped.stderr).toContain('directly (unwrapped)');
+    expect(JSON.parse(unwrapped.stdout.trim())).toEqual({
       bypass: null,
       httpsProxy: null,
       sslCertFile: null,
       nodeExtraCa: null,
     });
-    expect(fs.existsSync(path.join(tmpHome, '.fiche', 'warp-ca.pem'))).toBe(false);
+    expect(fs.existsSync(path.join(tmpUnwrappedHome, '.fiche', 'warp-ca.pem'))).toBe(false);
   });
 
   it('answers 426 websocket_unsupported on matched Codex/OpenAI routes while dialing upstream for unmatched WS paths', async () => {

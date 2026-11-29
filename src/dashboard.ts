@@ -37,6 +37,7 @@ import type { ProxyEvent } from './core/proxy.js';
 import type { TrackEvent } from './core/tracker.js';
 import { anthropicReadRate, anthropicWriteRate5m, estimateBillUsd, inputUsdPerMtok, isPricedModel, priceMode, priceSourceFor, PRICE_SNAPSHOT, resolvePricing, type PriceSource } from './core/pricing.js';
 import { imagingHealthIssues } from './core/imaging-health.js';
+import { FICHE_VERSION } from './core/version.js';
 import { CohortAccumulator, type Cohort } from './core/holdout.js';
 import type { BaselineSource } from './core/transform.js';
 import { readTurnReport } from './turn-report.js';
@@ -727,10 +728,8 @@ function gptEff(args: {
   };
 }
 
-declare const __FICHE_VERSION__: string | undefined;
-
 function defaultDashboardVersion(): string {
-  return typeof __FICHE_VERSION__ !== 'undefined' ? __FICHE_VERSION__ : '0.20.1';
+  return FICHE_VERSION;
 }
 
 export interface DashboardHooks {

@@ -9,7 +9,7 @@
 #   ./bundle.sh --unsigned    # skip code signing (for split CI build jobs)
 #
 # Optional env overrides:
-#   CFBundleShortVersionString  (defaults to version from ../../package.json, or 0.20.1)
+#   CFBundleShortVersionString  (defaults to version from ../../package.json)
 #   CFBundleVersion             (defaults to apps/macos-bar/BUILD_NUMBER, or 1)
 #   SWIFTPM_ARGS                (extra flags passed to swift build, e.g. --disable-sandbox)
 
@@ -53,7 +53,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DEFAULT_VERSION="0.20.1"
+DEFAULT_VERSION=""
 if [[ -f "${REPO_ROOT}/package.json" ]]; then
   PARSED_VER="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/package.json" | head -n 1 || true)"
   if [[ -n "${PARSED_VER}" ]]; then
@@ -62,7 +62,13 @@ if [[ -f "${REPO_ROOT}/package.json" ]]; then
 fi
 
 DEFAULT_BUILD_VERSION="1"
-if [[ -f "${SCRIPT_DIR}/BUILD_NUMBER" ]]; then
+if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  GIT_REV_COUNT="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || true)"
+  if [[ "${GIT_REV_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
+    DEFAULT_BUILD_VERSION="${GIT_REV_COUNT}"
+  fi
+fi
+if [[ "${DEFAULT_BUILD_VERSION}" == "1" && -f "${SCRIPT_DIR}/BUILD_NUMBER" ]]; then
   PARSED_BUILD="$(tr -d '[:space:]' < "${SCRIPT_DIR}/BUILD_NUMBER")"
   if [[ "${PARSED_BUILD}" =~ ^[1-9][0-9]*$ ]]; then
     DEFAULT_BUILD_VERSION="${PARSED_BUILD}"
@@ -73,6 +79,10 @@ if [[ -f "${SCRIPT_DIR}/BUILD_NUMBER" ]]; then
 fi
 
 SHORT_VERSION="${CFBundleShortVersionString:-${DEFAULT_VERSION}}"
+if [[ -z "${SHORT_VERSION}" ]]; then
+  echo "ERROR: Could not determine CFBundleShortVersionString from package.json or env" >&2
+  exit 1
+fi
 BUILD_VERSION="${CFBundleVersion:-${DEFAULT_BUILD_VERSION}}"
 
 if [[ ! "${SHORT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$ ]]; then

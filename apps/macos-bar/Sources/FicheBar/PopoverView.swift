@@ -1,4 +1,5 @@
 import AppKit
+import FicheBarCore
 import SwiftUI
 
 // MARK: - Tabs & Classifications
@@ -441,7 +442,7 @@ struct PopoverView: View {
                 .fontWidth(theme.fontWidth)
                 .foregroundStyle(theme.primaryText)
 
-            Text("v\(controller.health?.version ?? "0.20.1")")
+            Text("v\(FicheAppVersion.displayVersion(daemonVersion: controller.health?.version))")
                 .font(.footnote)
                 .foregroundStyle(theme.tertiaryText)
 
@@ -1620,12 +1621,13 @@ struct PopoverView: View {
                                 .disabled(!isOnline || controller.isBusy)
                                 .help("Quit \(app.displayName) cleanly and relaunch attached through Fiche")
                             } else if app.attachmentState == .attached {
-                                Button("Open") {
-                                    controller.launchDesktopAppViaFiche(app.name)
+                                Button("Focus") {
+                                    controller.focusOrOpenDesktopApp(app.name)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(!isOnline || controller.isBusy)
+                                .help("Bring the running Fiche-attached \(app.displayName) window to the front")
                             } else {
                                 Button("Open") {
                                     controller.launchDesktopAppViaFiche(app.name)

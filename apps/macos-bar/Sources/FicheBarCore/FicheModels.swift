@@ -2,27 +2,27 @@ import Foundation
 
 // MARK: - Dynamic CodingKey & Resilient Decoding Helpers
 
-struct DynamicCodingKey: CodingKey, Hashable {
-    var stringValue: String
-    var intValue: Int?
+public struct DynamicCodingKey: CodingKey, Hashable {
+    public var stringValue: String
+    public var intValue: Int?
 
-    init?(stringValue: String) {
+    public init?(stringValue: String) {
         self.stringValue = stringValue
         self.intValue = nil
     }
 
-    init?(intValue: Int) {
+    public init?(intValue: Int) {
         self.stringValue = String(intValue)
         self.intValue = intValue
     }
 
-    init(_ string: String) {
+    public init(_ string: String) {
         self.stringValue = string
         self.intValue = nil
     }
 }
 
-extension KeyedDecodingContainer where Key == DynamicCodingKey {
+public extension KeyedDecodingContainer where Key == DynamicCodingKey {
     func firstString(_ keys: String...) -> String? {
         for name in keys {
             let key = DynamicCodingKey(name)
@@ -92,7 +92,7 @@ extension KeyedDecodingContainer where Key == DynamicCodingKey {
 
 // MARK: - Daemon State
 
-enum DaemonPhase: String, Sendable, Equatable {
+public enum DaemonPhase: String, Sendable, Equatable {
     case stopped
     case starting
     case paused
@@ -101,22 +101,22 @@ enum DaemonPhase: String, Sendable, Equatable {
 
 // MARK: - GET /api/health
 
-struct HealthResponse: Decodable, Sendable, Equatable {
-    let ok: Bool
-    let name: String?
-    let version: String?
-    let pid: Int?
-    let host: String?
-    let port: Int?
-    let uptimeSec: Double?
-    let compressionEnabled: Bool?
-    let priceMode: String?
-    let allowedModels: [String]?
-    let enabledProviders: [String]?
-    let eventsFile: String?
-    let activeRequests: Int?
+public struct HealthResponse: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let name: String?
+    public let version: String?
+    public let pid: Int?
+    public let host: String?
+    public let port: Int?
+    public let uptimeSec: Double?
+    public let compressionEnabled: Bool?
+    public let priceMode: String?
+    public let allowedModels: [String]?
+    public let enabledProviders: [String]?
+    public let eventsFile: String?
+    public let activeRequests: Int?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.ok = c.firstBool("ok") ?? true
         self.name = c.firstString("name")
@@ -136,22 +136,22 @@ struct HealthResponse: Decodable, Sendable, Equatable {
 
 // MARK: - GET /proxy-stats
 
-struct RenderCacheStats: Decodable, Sendable, Equatable {
-    let entries: Int
-    let bytes: Int64
-    let maxBytes: Int64
-    let hits: Int
-    let misses: Int
-    let evictions: Int
-    let oversized: Int
+public struct RenderCacheStats: Decodable, Sendable, Equatable {
+    public let entries: Int
+    public let bytes: Int64
+    public let maxBytes: Int64
+    public let hits: Int
+    public let misses: Int
+    public let evictions: Int
+    public let oversized: Int
 
-    var hitRatePct: Double? {
+    public var hitRatePct: Double? {
         let total = hits + misses
         guard total > 0 else { return nil }
         return (Double(hits) / Double(total)) * 100.0
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.entries = c.firstInt("entries") ?? 0
         self.bytes = c.firstInt64("bytes") ?? 0
@@ -163,15 +163,15 @@ struct RenderCacheStats: Decodable, Sendable, Equatable {
     }
 }
 
-struct PricingAssumptions: Decodable, Sendable, Equatable {
-    let priceMode: String?
-    let priceSnapshot: String?
-    let inputPerMtok: Double?
-    let source: String?
-    let usdPricedRequests: Int?
-    let usdUnpricedRequests: Int?
+public struct PricingAssumptions: Decodable, Sendable, Equatable {
+    public let priceMode: String?
+    public let priceSnapshot: String?
+    public let inputPerMtok: Double?
+    public let source: String?
+    public let usdPricedRequests: Int?
+    public let usdUnpricedRequests: Int?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.priceMode = c.firstString("price_mode", "priceMode")
         self.priceSnapshot = c.firstString("price_snapshot", "priceSnapshot")
@@ -182,24 +182,24 @@ struct PricingAssumptions: Decodable, Sendable, Equatable {
     }
 }
 
-struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
-    let date: String
-    let requests: Int
-    let compressed: Int
-    let imaged: Int
-    let textCompressed: Int
-    let baselineInputWeighted: Double
-    let actualInputWeighted: Double
-    let savedTokens: Double
-    let rawSavedTokens: Double
-    let savedPct: Double
-    let savedUsd: Double
-    let cliffSavedUsd: Double
-    let isToday: Bool
+public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
+    public let date: String
+    public let requests: Int
+    public let compressed: Int
+    public let imaged: Int
+    public let textCompressed: Int
+    public let baselineInputWeighted: Double
+    public let actualInputWeighted: Double
+    public let savedTokens: Double
+    public let rawSavedTokens: Double
+    public let savedPct: Double
+    public let savedUsd: Double
+    public let cliffSavedUsd: Double
+    public let isToday: Bool
 
-    var id: String { date }
+    public var id: String { date }
 
-    var shortDateLabel: String {
+    public var shortDateLabel: String {
         if isToday { return "Today" }
         let parts = date.split(separator: "-")
         guard parts.count == 3, let month = Int(parts[1]), let day = Int(parts[2]), (1...12).contains(month) else {
@@ -209,7 +209,7 @@ struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
         return "\(months[month - 1]) \(day)"
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.date = c.firstString("date") ?? ""
         self.requests = c.firstInt("requests") ?? 0
@@ -229,53 +229,93 @@ struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
     }
 }
 
-enum DesktopAppAttachmentState: String, Sendable, Equatable {
+public enum DesktopAppAttachmentState: String, Sendable, Equatable {
     case attached
     case launchedWithoutProxyFlag
     case runningDirect
     case stopped
 }
 
-struct DiscoveredDesktopApp: Identifiable, Sendable, Equatable {
-    let id: String
-    let name: String
-    let displayName: String
-    let bundlePath: String
-    let isElectron: Bool
-    let attachmentState: DesktopAppAttachmentState
-    let attachedPIDs: [Int32]
-    let directPIDs: [Int32]
+public struct DiscoveredDesktopApp: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let displayName: String
+    public let bundlePath: String
+    public let isElectron: Bool
+    public let attachmentState: DesktopAppAttachmentState
+    public let attachedPIDs: [Int32]
+    public let directPIDs: [Int32]
+
+    public init(
+        id: String,
+        name: String,
+        displayName: String,
+        bundlePath: String,
+        isElectron: Bool,
+        attachmentState: DesktopAppAttachmentState,
+        attachedPIDs: [Int32],
+        directPIDs: [Int32]
+    ) {
+        self.id = id
+        self.name = name
+        self.displayName = displayName
+        self.bundlePath = bundlePath
+        self.isElectron = isElectron
+        self.attachmentState = attachmentState
+        self.attachedPIDs = attachedPIDs
+        self.directPIDs = directPIDs
+    }
 }
 
-struct DiscoveredCLIAgent: Identifiable, Sendable, Equatable {
-    let id: String
-    let name: String
-    let command: String
-    let provider: String
-    let installed: Bool
-    let binaryPath: String?
-    let attachedCount: Int
-    let directCount: Int
+public struct DiscoveredCLIAgent: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let command: String
+    public let provider: String
+    public let installed: Bool
+    public let binaryPath: String?
+    public let attachedCount: Int
+    public let directCount: Int
+
+    public init(
+        id: String,
+        name: String,
+        command: String,
+        provider: String,
+        installed: Bool,
+        binaryPath: String?,
+        attachedCount: Int,
+        directCount: Int
+    ) {
+        self.id = id
+        self.name = name
+        self.command = command
+        self.provider = provider
+        self.installed = installed
+        self.binaryPath = binaryPath
+        self.attachedCount = attachedCount
+        self.directCount = directCount
+    }
 }
 
-struct ModelStats: Decodable, Sendable, Equatable {
-    let requests: Int
-    let compressedRequests: Int
-    let imagedRequests: Int
-    let textCompressedRequests: Int
-    let baselineInputWeighted: Double
-    let actualInputWeighted: Double
-    let savedInputTokens: Double
-    let rawSavedTokens: Double
-    let savedPct: Double
-    let savedUsd: Double
-    let priced: Bool?
-    let usdPricedRequests: Int?
-    let usdUnpricedRequests: Int?
-    let cliffAvoidedEvents: Int
-    let cliffSavedUsd: Double
+public struct ModelStats: Decodable, Sendable, Equatable {
+    public let requests: Int
+    public let compressedRequests: Int
+    public let imagedRequests: Int
+    public let textCompressedRequests: Int
+    public let baselineInputWeighted: Double
+    public let actualInputWeighted: Double
+    public let savedInputTokens: Double
+    public let rawSavedTokens: Double
+    public let savedPct: Double
+    public let savedUsd: Double
+    public let priced: Bool?
+    public let usdPricedRequests: Int?
+    public let usdUnpricedRequests: Int?
+    public let cliffAvoidedEvents: Int
+    public let cliffSavedUsd: Double
 
-    var isUnpriced: Bool {
+    public var isUnpriced: Bool {
         if let priced {
             return !priced
         }
@@ -285,7 +325,7 @@ struct ModelStats: Decodable, Sendable, Equatable {
         return abs(savedInputTokens) >= 0.5 && abs(savedUsd) < 1e-9
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.requests = c.firstInt("requests", "turns", "count") ?? 0
         self.compressedRequests = c.firstInt("compressed_requests", "compressedRequests", "compressed") ?? 0
@@ -315,14 +355,14 @@ struct ModelStats: Decodable, Sendable, Equatable {
     }
 }
 
-struct ImagingHealthItem: Decodable, Sendable, Equatable {
-    let model: String
-    let state: String
-    let consecutiveImaged4xx: Int
-    let lastImagedStatus: Int?
-    let reason: String?
+public struct ImagingHealthItem: Decodable, Sendable, Equatable {
+    public let model: String
+    public let state: String
+    public let consecutiveImaged4xx: Int
+    public let lastImagedStatus: Int?
+    public let reason: String?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.model = c.firstString("model") ?? ""
         self.state = c.firstString("state") ?? "ok"
@@ -332,37 +372,37 @@ struct ImagingHealthItem: Decodable, Sendable, Equatable {
     }
 }
 
-struct ProxyStatsResponse: Decodable, Sendable, Equatable {
-    let requests: Int
-    let compressedRequests: Int
-    let imagedRequests: Int
-    let textCompressedRequests: Int
-    let passthrough: Int
-    let baselineInputWeighted: Double
-    let actualInputWeighted: Double
-    let savedInputTokens: Double
-    let rawSavedTokens: Double
-    let savedPct: Double
-    let savedUsd: Double
-    let cliffAvoidedEvents: Int
-    let cliffSavedUsd: Double
-    let uptimeSec: Double?
-    let compressionEnabled: Bool?
-    let renderCache: RenderCacheStats?
-    let pricingAssumptions: PricingAssumptions?
-    let imagingHealth: [ImagingHealthItem]
-    let hydrationTokens: Int
-    let allowedModels: [String]?
-    let byModel: [String: ModelStats]
-    let today: DailySavingsPoint?
-    let daily: [DailySavingsPoint]
+public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
+    public let requests: Int
+    public let compressedRequests: Int
+    public let imagedRequests: Int
+    public let textCompressedRequests: Int
+    public let passthrough: Int
+    public let baselineInputWeighted: Double
+    public let actualInputWeighted: Double
+    public let savedInputTokens: Double
+    public let rawSavedTokens: Double
+    public let savedPct: Double
+    public let savedUsd: Double
+    public let cliffAvoidedEvents: Int
+    public let cliffSavedUsd: Double
+    public let uptimeSec: Double?
+    public let compressionEnabled: Bool?
+    public let renderCache: RenderCacheStats?
+    public let pricingAssumptions: PricingAssumptions?
+    public let imagingHealth: [ImagingHealthItem]
+    public let hydrationTokens: Int
+    public let allowedModels: [String]?
+    public let byModel: [String: ModelStats]
+    public let today: DailySavingsPoint?
+    public let daily: [DailySavingsPoint]
 
-    var allRequestsUnpriced: Bool {
+    public var allRequestsUnpriced: Bool {
         guard let pa = pricingAssumptions else { return false }
         return (pa.usdPricedRequests ?? 0) == 0 && (pa.usdUnpricedRequests ?? 0) > 0
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         let reqs = c.firstInt("requests") ?? 0
         let comp = c.firstInt("compressed_requests", "compressedRequests") ?? 0
@@ -396,23 +436,23 @@ struct ProxyStatsResponse: Decodable, Sendable, Equatable {
 
 // MARK: - GET /api/last-turn.json
 
-struct LastTurnSnapshot: Decodable, Sendable, Equatable {
-    let ts: String?
-    let model: String?
-    let rawInputTokens: Double?
-    let inputTokens: Double?
-    let savedTokens: Double
-    let savedPct: Double?
-    let savedUsd: Double
-    let stages: [String]
-    let compressed: Bool
-    let cacheReadTokens: Double?
-    let cacheHitPct: Double?
-    let cliffAvoidedAt: Double?
-    let cliffSavedUsd: Double?
-    let sessionId: String?
+public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
+    public let ts: String?
+    public let model: String?
+    public let rawInputTokens: Double?
+    public let inputTokens: Double?
+    public let savedTokens: Double
+    public let savedPct: Double?
+    public let savedUsd: Double
+    public let stages: [String]
+    public let compressed: Bool
+    public let cacheReadTokens: Double?
+    public let cacheHitPct: Double?
+    public let cliffAvoidedAt: Double?
+    public let cliffSavedUsd: Double?
+    public let sessionId: String?
 
-    var effectiveSavedPct: Double? {
+    public var effectiveSavedPct: Double? {
         if let savedPct { return savedPct }
         let raw = rawInputTokens ?? inputTokens ?? 0
         if raw > 0, savedTokens != 0 {
@@ -424,7 +464,7 @@ struct LastTurnSnapshot: Decodable, Sendable, Equatable {
         return nil
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.ts = c.firstString("ts")
         self.model = c.firstString("model")
@@ -444,17 +484,17 @@ struct LastTurnSnapshot: Decodable, Sendable, Equatable {
     }
 }
 
-struct SessionRollup: Decodable, Sendable, Equatable {
-    let sessionId: String?
-    let turns: Int
-    let compressedTurns: Int
-    let savedTokens: Double
-    let savedPct: Double?
-    let savedUsd: Double
-    let cliffSavedUsd: Double
-    let avgCacheHitPct: Double?
+public struct SessionRollup: Decodable, Sendable, Equatable {
+    public let sessionId: String?
+    public let turns: Int
+    public let compressedTurns: Int
+    public let savedTokens: Double
+    public let savedPct: Double?
+    public let savedUsd: Double
+    public let cliffSavedUsd: Double
+    public let avgCacheHitPct: Double?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.sessionId = c.firstString("sessionId", "session_id")
         self.turns = c.firstInt("turns") ?? 0
@@ -467,13 +507,13 @@ struct SessionRollup: Decodable, Sendable, Equatable {
     }
 }
 
-struct LastTurnResponse: Decodable, Sendable, Equatable {
-    let eventsFile: String?
-    let hasNewTurn: Bool
-    let lastTurn: LastTurnSnapshot?
-    let session: SessionRollup?
+public struct LastTurnResponse: Decodable, Sendable, Equatable {
+    public let eventsFile: String?
+    public let hasNewTurn: Bool
+    public let lastTurn: LastTurnSnapshot?
+    public let session: SessionRollup?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.eventsFile = c.firstString("eventsFile", "events_file")
         self.hasNewTurn = c.firstBool("hasNewTurn", "has_new_turn") ?? false
@@ -485,10 +525,10 @@ struct LastTurnResponse: Decodable, Sendable, Equatable {
 
 // MARK: - POST /api/compression
 
-struct CompressionToggleResponse: Decodable, Sendable {
-    let compressionEnabled: Bool
+public struct CompressionToggleResponse: Decodable, Sendable {
+    public let compressionEnabled: Bool
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.compressionEnabled = c.firstBool("compression_enabled", "compressionEnabled", "enabled") ?? true
     }
@@ -496,12 +536,12 @@ struct CompressionToggleResponse: Decodable, Sendable {
 
 // MARK: - `fiche service self-heal --json`
 
-struct SelfHealPendingSoak: Decodable, Sendable, Equatable {
-    let version: String
-    let cutoverAtMs: Double
-    let soakMs: Double
+public struct SelfHealPendingSoak: Decodable, Sendable, Equatable {
+    public let version: String
+    public let cutoverAtMs: Double
+    public let soakMs: Double
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.version = c.firstString("version") ?? ""
         self.cutoverAtMs = c.firstDouble("cutover_at_ms", "cutoverAtMs") ?? 0
@@ -509,20 +549,20 @@ struct SelfHealPendingSoak: Decodable, Sendable, Equatable {
     }
 }
 
-struct SelfHealStatusResponse: Decodable, Sendable, Equatable {
-    let ok: Bool
-    let action: String
-    let reason: String
-    let checkOnly: Bool
-    let installOrigin: String
-    let cliVersion: String
-    let daemonVersion: String?
-    let targetVersion: String?
-    let latestAvailable: String?
-    let quarantinedVersions: [String]
-    let pendingSoak: SelfHealPendingSoak?
+public struct SelfHealStatusResponse: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let action: String
+    public let reason: String
+    public let checkOnly: Bool
+    public let installOrigin: String
+    public let cliVersion: String
+    public let daemonVersion: String?
+    public let targetVersion: String?
+    public let latestAvailable: String?
+    public let quarantinedVersions: [String]
+    public let pendingSoak: SelfHealPendingSoak?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.ok = c.firstBool("ok") ?? false
         self.action = c.firstString("action") ?? "unknown"
@@ -540,14 +580,14 @@ struct SelfHealStatusResponse: Decodable, Sendable, Equatable {
 
 // MARK: - GET / POST /api/models
 
-struct ModelCatalogItem: Decodable, Identifiable, Sendable, Equatable {
-    let id: String
-    let label: String
-    let family: String
-    let hint: String?
-    let engineMode: String?
+public struct ModelCatalogItem: Decodable, Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let family: String
+    public let hint: String?
+    public let engineMode: String?
 
-    init(id: String, label: String, family: String, hint: String? = nil, engineMode: String? = nil) {
+    public init(id: String, label: String, family: String, hint: String? = nil, engineMode: String? = nil) {
         self.id = id
         self.label = label
         self.family = family
@@ -555,7 +595,7 @@ struct ModelCatalogItem: Decodable, Identifiable, Sendable, Equatable {
         self.engineMode = engineMode
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         if let single = try? decoder.singleValueContainer(), let idStr = try? single.decode(String.self) {
             self.id = idStr
             self.label = idStr
@@ -573,7 +613,7 @@ struct ModelCatalogItem: Decodable, Identifiable, Sendable, Equatable {
         self.engineMode = c.firstString("engine_mode", "engineMode")
     }
 
-    static func inferFamily(for id: String) -> String {
+    public static func inferFamily(for id: String) -> String {
         let lower = id.lowercased()
         let base = lower.split(separator: "/").last.map(String.init) ?? lower
         if base.hasPrefix("claude") { return "Anthropic" }
@@ -604,7 +644,7 @@ struct ModelCatalogItem: Decodable, Identifiable, Sendable, Equatable {
         return "Custom"
     }
 
-    static let curatedDefaults: [ModelCatalogItem] = [
+    public static let curatedDefaults: [ModelCatalogItem] = [
         ModelCatalogItem(id: "claude-fable-5", label: "Claude Fable 5", family: "Anthropic", hint: "Optical + 4-layer"),
         ModelCatalogItem(id: "claude-opus-5-5", label: "Claude Opus 5.5", family: "Anthropic", hint: "4-layer text"),
         ModelCatalogItem(id: "gemini", label: "Gemini (all)", family: "Google", hint: "Optical + 4-layer"),
@@ -622,13 +662,13 @@ struct ModelCatalogItem: Decodable, Identifiable, Sendable, Equatable {
     ]
 }
 
-struct ModelsResponse: Decodable, Sendable {
-    let allowedModels: [String]
-    let configuredModels: [String]
-    let catalog: [ModelCatalogItem]
-    let compressionEnabled: Bool?
+public struct ModelsResponse: Decodable, Sendable {
+    public let allowedModels: [String]
+    public let configuredModels: [String]
+    public let catalog: [ModelCatalogItem]
+    public let compressionEnabled: Bool?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         if let single = try? decoder.singleValueContainer(), let list = try? single.decode([String].self) {
             self.allowedModels = list
             self.configuredModels = list
@@ -647,22 +687,22 @@ struct ModelsResponse: Decodable, Sendable {
     }
 }
 
-struct KoshaSyncResponse: Decodable, Sendable {
-    let ok: Bool
-    let applied: Bool
-    let replace: Bool
-    let source: String
-    let providers: [String]
-    let providersMatched: [String]
-    let scannedModels: Int
-    let matchedModels: Int
-    let discoveredCount: Int
-    let added: [String]
-    let models: [String]
-    let saved: Bool
-    let synced: Bool
+public struct KoshaSyncResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let applied: Bool
+    public let replace: Bool
+    public let source: String
+    public let providers: [String]
+    public let providersMatched: [String]
+    public let scannedModels: Int
+    public let matchedModels: Int
+    public let discoveredCount: Int
+    public let added: [String]
+    public let models: [String]
+    public let saved: Bool
+    public let synced: Bool
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.ok = c.firstBool("ok") ?? true
         self.applied = c.firstBool("applied") ?? false
@@ -682,18 +722,18 @@ struct KoshaSyncResponse: Decodable, Sendable {
 
 // MARK: - GET /api/mmu/stats & /api/calibration
 
-struct MmuStatsSnapshot: Decodable, Sendable, Equatable {
-    let pagesStored: Int
-    let pagesEvicted: Int
-    let activePages: Int
-    let activeBytes: Int64
-    let tailHydrations: Int
-    let tailHydrationTokens: Int
-    let markovFolds: Int
-    let skillsStubbed: Int
-    let densityPrunedBlocks: Int
+public struct MmuStatsSnapshot: Decodable, Sendable, Equatable {
+    public let pagesStored: Int
+    public let pagesEvicted: Int
+    public let activePages: Int
+    public let activeBytes: Int64
+    public let tailHydrations: Int
+    public let tailHydrationTokens: Int
+    public let markovFolds: Int
+    public let skillsStubbed: Int
+    public let densityPrunedBlocks: Int
 
-    init(
+    public init(
         pagesStored: Int = 0,
         pagesEvicted: Int = 0,
         activePages: Int = 0,
@@ -715,7 +755,7 @@ struct MmuStatsSnapshot: Decodable, Sendable, Equatable {
         self.densityPrunedBlocks = densityPrunedBlocks
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.pagesStored = c.firstInt("pagesStored", "pages_stored") ?? 0
         self.pagesEvicted = c.firstInt("pagesEvicted", "pages_evicted") ?? 0
@@ -729,18 +769,18 @@ struct MmuStatsSnapshot: Decodable, Sendable, Equatable {
     }
 }
 
-struct MmuLimitsSnapshot: Decodable, Sendable, Equatable {
-    let maxPages: Int
-    let maxBytes: Int64
-    let persisted: Bool
+public struct MmuLimitsSnapshot: Decodable, Sendable, Equatable {
+    public let maxPages: Int
+    public let maxBytes: Int64
+    public let persisted: Bool
 
-    init(maxPages: Int = 512, maxBytes: Int64 = 16 * 1024 * 1024, persisted: Bool = false) {
+    public init(maxPages: Int = 512, maxBytes: Int64 = 16 * 1024 * 1024, persisted: Bool = false) {
         self.maxPages = maxPages
         self.maxBytes = maxBytes
         self.persisted = persisted
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.maxPages = c.firstInt("maxPages", "max_pages") ?? 512
         self.maxBytes = c.firstInt64("maxBytes", "max_bytes") ?? Int64(16 * 1024 * 1024)
@@ -748,44 +788,78 @@ struct MmuLimitsSnapshot: Decodable, Sendable, Equatable {
     }
 }
 
-struct PrefixTapeSnapshot: Decodable, Sendable, Equatable {
-    let stage2Entries: Int
-    let stage2Hits: Int
-    let stage2Misses: Int
-    let sealSessions: Int
-    let totalSeals: Int
-    let sealHits: Int
-    let casiEntries: Int
-    let casiHits: Int
-    let casiMisses: Int
+public struct PrefixTapeSnapshot: Decodable, Sendable, Equatable {
+    public let stage2Entries: Int
+    public let stage2Hits: Int
+    public let stage2Misses: Int
+    public let sealSessions: Int
+    public let totalSeals: Int
+    public let sealHits: Int
+    public let casiEntries: Int
+    public let casiHits: Int
+    public let casiMisses: Int
 
-    var totalHits: Int { stage2Hits + sealHits + casiHits }
-    var totalLookups: Int { totalHits + stage2Misses + casiMisses }
-    var hitPct: Double? {
+    public init(
+        stage2Entries: Int,
+        stage2Hits: Int,
+        stage2Misses: Int,
+        sealSessions: Int,
+        totalSeals: Int,
+        sealHits: Int,
+        casiEntries: Int,
+        casiHits: Int,
+        casiMisses: Int
+    ) {
+        self.stage2Entries = stage2Entries
+        self.stage2Hits = stage2Hits
+        self.stage2Misses = stage2Misses
+        self.sealSessions = sealSessions
+        self.totalSeals = totalSeals
+        self.sealHits = sealHits
+        self.casiEntries = casiEntries
+        self.casiHits = casiHits
+        self.casiMisses = casiMisses
+    }
+
+    public var totalHits: Int { stage2Hits + sealHits + casiHits }
+    public var totalLookups: Int { totalHits + stage2Misses + casiMisses }
+    public var hitPct: Double? {
         guard totalLookups > 0 else { return nil }
         return (Double(totalHits) / Double(totalLookups)) * 100.0
     }
 }
 
-struct MmuStatsResponse: Decodable, Sendable, Equatable {
-    let stats: MmuStatsSnapshot
-    let pageCount: Int
-    let limits: MmuLimitsSnapshot?
-    let prefixTape: PrefixTapeSnapshot?
+public struct MmuStatsResponse: Decodable, Sendable, Equatable {
+    public let stats: MmuStatsSnapshot
+    public let pageCount: Int
+    public let limits: MmuLimitsSnapshot?
+    public let prefixTape: PrefixTapeSnapshot?
+
+    public init(
+        stats: MmuStatsSnapshot,
+        pageCount: Int,
+        limits: MmuLimitsSnapshot?,
+        prefixTape: PrefixTapeSnapshot?
+    ) {
+        self.stats = stats
+        self.pageCount = pageCount
+        self.limits = limits
+        self.prefixTape = prefixTape
+    }
 }
 
-struct CalibratedModelProfile: Decodable, Identifiable, Sendable, Equatable {
-    var id: String { model }
-    let model: String
-    let band: String
-    let cols: Int
-    let maxHeightPx: Int
-    let calibratedAtIso: String
-    let source: String
-    let overallScore: Double
-    let passed: Bool
+public struct CalibratedModelProfile: Decodable, Identifiable, Sendable, Equatable {
+    public var id: String { model }
+    public let model: String
+    public let band: String
+    public let cols: Int
+    public let maxHeightPx: Int
+    public let calibratedAtIso: String
+    public let source: String
+    public let overallScore: Double
+    public let passed: Bool
 
-    var shortBandLabel: String {
+    public var shortBandLabel: String {
         switch band.lowercased() {
         case "spleen-5x8": return "5×8"
         case "spleen-5x10": return "5×10"
@@ -796,7 +870,7 @@ struct CalibratedModelProfile: Decodable, Identifiable, Sendable, Equatable {
         }
     }
 
-    init(
+    public init(
         model: String,
         band: String,
         cols: Int,
@@ -816,7 +890,7 @@ struct CalibratedModelProfile: Decodable, Identifiable, Sendable, Equatable {
         self.passed = passed
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.model = c.firstString("model", "id") ?? ""
         self.band = c.firstString("band") ?? "text-only"
@@ -830,39 +904,47 @@ struct CalibratedModelProfile: Decodable, Identifiable, Sendable, Equatable {
     }
 }
 
-struct CalibrationResponse: Decodable, Sendable, Equatable {
-    let profiles: [CalibratedModelProfile]
+public struct CalibrationResponse: Decodable, Sendable, Equatable {
+    public let profiles: [CalibratedModelProfile]
 }
 
 // MARK: - GET / POST /api/providers
 
-struct ProviderDescriptor: Identifiable, Codable, Sendable, Equatable {
-    let id: String
-    let label: String
-    let tier: String
-    let hosts: [String]
-    var enabled: Bool
+public struct ProviderDescriptor: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let tier: String
+    public let hosts: [String]
+    public var enabled: Bool
 
-    var isFirstParty: Bool {
+    public init(id: String, label: String, tier: String, hosts: [String], enabled: Bool) {
+        self.id = id
+        self.label = label
+        self.tier = tier
+        self.hosts = hosts
+        self.enabled = enabled
+    }
+
+    public var isFirstParty: Bool {
         tier == "first-party"
     }
 
-    var hostsSubtitle: String {
+    public var hostsSubtitle: String {
         hosts.joined(separator: ", ")
     }
 
-    static let fallbackDefaults: [ProviderDescriptor] = [
+    public static let fallbackDefaults: [ProviderDescriptor] = [
         ProviderDescriptor(id: "anthropic", label: "Anthropic / Claude", tier: "first-party", hosts: ["api.anthropic.com"], enabled: true),
         ProviderDescriptor(id: "openai", label: "OpenAI / Codex", tier: "first-party", hosts: ["api.openai.com", "chatgpt.com"], enabled: true),
         ProviderDescriptor(id: "google", label: "Google / Gemini", tier: "first-party", hosts: ["generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"], enabled: true),
     ]
 }
 
-struct ProvidersResponse: Decodable, Sendable {
-    let providers: [ProviderDescriptor]
-    let enabled: [String]
+public struct ProvidersResponse: Decodable, Sendable {
+    public let providers: [ProviderDescriptor]
+    public let enabled: [String]
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.providers = (try? c.decodeIfPresent([ProviderDescriptor].self, forKey: DynamicCodingKey("providers"))) ?? []
         self.enabled = c.firstStringArray("enabled") ?? self.providers.filter(\.enabled).map(\.id)
@@ -871,12 +953,12 @@ struct ProvidersResponse: Decodable, Sendable {
 
 // MARK: - GET / POST /api/plugins
 
-enum PluginKind: String, Sendable, Equatable {
+public enum PluginKind: String, Sendable, Equatable {
     case stage
     case plugin
     case skill
 
-    var badgeTitle: String {
+    public var badgeTitle: String {
         switch self {
         case .stage: return "STAGE"
         case .plugin: return "PLUGIN"
@@ -884,7 +966,7 @@ enum PluginKind: String, Sendable, Equatable {
         }
     }
 
-    init(rawKind: String?) {
+    public init(rawKind: String?) {
         switch rawKind?.lowercased() {
         case "stage", "builtin", "compiler", "pipeline": self = .stage
         case "skill": self = .skill
@@ -893,17 +975,17 @@ enum PluginKind: String, Sendable, Equatable {
     }
 }
 
-struct PluginDescriptor: Decodable, Identifiable, Sendable, Equatable {
-    let id: String
-    let name: String
-    let description: String?
-    let kind: PluginKind
-    let source: String?
-    let enabled: Bool
-    let mutable: Bool
-    let path: String?
+public struct PluginDescriptor: Decodable, Identifiable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let description: String?
+    public let kind: PluginKind
+    public let source: String?
+    public let enabled: Bool
+    public let mutable: Bool
+    public let path: String?
 
-    init(
+    public init(
         id: String,
         name: String,
         description: String?,
@@ -923,7 +1005,7 @@ struct PluginDescriptor: Decodable, Identifiable, Sendable, Equatable {
         self.path = path
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         let id = c.firstString("id", "slug", "name") ?? UUID().uuidString
         self.id = id
@@ -937,7 +1019,7 @@ struct PluginDescriptor: Decodable, Identifiable, Sendable, Equatable {
         self.path = c.firstString("path", "file")
     }
 
-    func withKind(_ overrideKind: PluginKind) -> PluginDescriptor {
+    public func withKind(_ overrideKind: PluginKind) -> PluginDescriptor {
         PluginDescriptor(
             id: id,
             name: name,
@@ -950,7 +1032,7 @@ struct PluginDescriptor: Decodable, Identifiable, Sendable, Equatable {
         )
     }
 
-    func withEnabled(_ nextEnabled: Bool) -> PluginDescriptor {
+    public func withEnabled(_ nextEnabled: Bool) -> PluginDescriptor {
         PluginDescriptor(
             id: id,
             name: name,
@@ -964,11 +1046,11 @@ struct PluginDescriptor: Decodable, Identifiable, Sendable, Equatable {
     }
 }
 
-struct PluginsResponse: Decodable, Sendable {
-    let items: [PluginDescriptor]
-    let pluginsDir: String?
+public struct PluginsResponse: Decodable, Sendable {
+    public let items: [PluginDescriptor]
+    public let pluginsDir: String?
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         if let single = try? decoder.singleValueContainer(), let list = try? single.decode([PluginDescriptor].self) {
             self.items = list
             self.pluginsDir = nil
@@ -1003,8 +1085,8 @@ struct PluginsResponse: Decodable, Sendable {
 
 // MARK: - Formatting Helpers
 
-enum Fmt {
-    static func tokens(_ raw: Double) -> String {
+public enum Fmt {
+    public static func tokens(_ raw: Double) -> String {
         guard raw.isFinite else { return "0" }
         let absVal = abs(raw)
         if absVal < 0.5 { return "0" }
@@ -1020,25 +1102,25 @@ enum Fmt {
         return "\(sign)\(Int(absVal.rounded()))"
     }
 
-    static func tokens(_ raw: Int) -> String {
+    public static func tokens(_ raw: Int) -> String {
         tokens(Double(raw))
     }
 
     /// Formats a token saving delta where >0 is reduction (`-1.2K`) and <0 is overhead (`+1.2K`).
-    static func signedTokenDelta(_ raw: Double) -> String {
+    public static func signedTokenDelta(_ raw: Double) -> String {
         guard raw.isFinite, abs(raw) >= 0.5 else { return "0" }
         let mag = tokens(abs(raw))
         return raw > 0 ? "-\(mag)" : "+\(mag)"
     }
 
     /// Formats a percentage saving delta where >0 is reduction (`-45%`) and <0 is overhead (`+12%`).
-    static func signedPctDelta(_ raw: Double) -> String {
+    public static func signedPctDelta(_ raw: Double) -> String {
         guard raw.isFinite, abs(raw) >= 0.5 else { return "0%" }
         let mag = pct(abs(raw))
         return raw > 0 ? "-\(mag)" : "+\(mag)"
     }
 
-    static func usd(_ raw: Double) -> String {
+    public static func usd(_ raw: Double) -> String {
         guard raw.isFinite else { return "$0.00" }
         let absVal = abs(raw)
         if absVal == 0 { return "$0.00" }
@@ -1051,13 +1133,13 @@ enum Fmt {
         return "\(prefix)\(String(format: "%.1f", absVal))"
     }
 
-    static func pct(_ raw: Double) -> String {
+    public static func pct(_ raw: Double) -> String {
         if raw.isNaN || !raw.isFinite { return "0%" }
         let rounded = Int(raw.rounded())
         return "\(rounded)%"
     }
 
-    static func uptime(_ seconds: Double?) -> String {
+    public static func uptime(_ seconds: Double?) -> String {
         guard let seconds, seconds >= 0, seconds.isFinite else { return "—" }
         let total = Int(seconds)
         let days = total / 86_400
@@ -1070,14 +1152,14 @@ enum Fmt {
         return "\(secs)s"
     }
 
-    static func megabytes(_ bytes: Int64) -> String {
+    public static func megabytes(_ bytes: Int64) -> String {
         let mb = Double(max(0, bytes)) / (1024.0 * 1024.0)
         if mb >= 100 { return String(format: "%.0f", mb) }
         if mb >= 10 { return String(format: "%.1f", mb) }
         return String(format: "%.1f", mb)
     }
 
-    static func compactBytes(_ bytes: Int64) -> String {
+    public static func compactBytes(_ bytes: Int64) -> String {
         let clamped = max(0, bytes)
         if clamped < 1024 { return "\(clamped) B" }
         let kb = Double(clamped) / 1024.0
@@ -1087,7 +1169,7 @@ enum Fmt {
         return String(format: "%.2f MB", mb)
     }
 
-    static func stageLabel(_ stage: String) -> String {
+    public static func stageLabel(_ stage: String) -> String {
         switch stage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "image", "optical", "microfiche": return "OPTICAL"
         case "hybrid_slab_optical": return "HYBRID"
@@ -1111,7 +1193,7 @@ enum Fmt {
         }
     }
 
-    static func compactModelName(_ model: String?) -> String {
+    public static func compactModelName(_ model: String?) -> String {
         guard let model, !model.isEmpty else { return "No turns yet" }
         return model
             .replacingOccurrences(of: "claude-", with: "")

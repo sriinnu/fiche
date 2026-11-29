@@ -22,10 +22,13 @@ import {
 import { createWarpRuntime, loadOrCreateWarpToken } from './warp/index.js';
 import { createNodeUpstreamFetch } from './node-fetch.js';
 import {
+  discoverInstalledCliAgents,
+  discoverInstalledDesktopAgents,
   renderShellInitScript,
   resolveMacAppBundle,
   type ResolvedMacApp,
 } from './warp/app-launch.js';
+import { FICHE_VERSION } from './core/version.js';
 import { runMcpCommand } from './mcp/cli.js';
 import { once } from 'node:events';
 import * as crypto from 'node:crypto';
@@ -692,11 +695,13 @@ Usage:
                          ([stats | pages | page <id>] [--query <text>] [--session <key>] [--port P] [--json])
   fiche export [...]     render files/diff to PNG pages + cost report (see fiche export --help)
   fiche mcp [--http P]   MCP server for every agent (stdio, or Streamable HTTP)
-  fiche warp [--app <Name|Path>] [--port <N>] [--providers <csv|all|none>] [--all-providers] [--verbose] [--route PATTERN=TARGET]... -- CMD
+  fiche warp [--app <Name|Path>] [--relaunch] [--allow-unwrapped-fallback] [--port <N>] [--providers <csv|all|none>] [--all-providers] [--verbose] [--route PATTERN=TARGET]... -- CMD
                         run a CLI or macOS desktop app (Cursor, Antigravity,
                         Claude, ChatGPT/Codex...) behind the proxy without a
                         custom base URL, so client-side first-party gates keep
                         working. Only opted-in providers are intercepted.
+  fiche agents [--json] inspect supported coding-agent CLIs & desktop apps catalog
+                        and local installation status
   fiche shell-init [--wrap] [--port <N>]
                         print zsh/bash helper functions (fclaude, fcodex, fribhu,
                         fagy, fcursor, fiche-app) or transparent wrappers (--wrap).
@@ -808,23 +813,8 @@ Use with OpenAI-compatible GPT clients:
 `);
 }
 
-// Package version, inlined at bundle time by scripts/build.mjs via esbuild
-// `define`. Under a non-bundled dev runner (tsx) the identifier is not defined;
-// `typeof` returns "undefined" instead of throwing (ECMA-262 §13.5.3), so the
-// guard is safe. `npm_package_version` is only a dev fallback: npm sets it just
-// inside its own run-script env, so for `npx @sriinnu/fiche` or a global bin it is
-// undefined (or reflects the *consumer's* package), never this tool's version.
-declare const __FICHE_VERSION__: string | undefined;
-declare const __INKLING_VERSION__: string | undefined;
-
 function resolvedCliVersion(): string {
-  const injected =
-    typeof __FICHE_VERSION__ === 'string'
-      ? __FICHE_VERSION__
-      : typeof __INKLING_VERSION__ === 'string'
-        ? __INKLING_VERSION__
-        : undefined;
-  return injected ?? process.env.npm_package_version ?? '0.20.1';
+  return process.env.npm_package_version || FICHE_VERSION;
 }
 
 function printVersion(): void {
@@ -2954,10 +2944,67 @@ async function main(): Promise<void> {
     }
     process.exit(0);
   }
+  if (argv[0] === 'agents') {
+    const rest = argv.slice(1);
+    const jsonFlag = rest.includes('--json');
+    if (rest.includes('-h') || rest.includes('--help')) {
+      console.log('Usage: fiche agents [--json]');
+      return;
+    }
+    const desktopAgents = discoverInstalledDesktopAgents();
+    const cliAgents = discoverInstalledCliAgents();
+    if (jsonFlag) {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            ok: true,
+            catalog_version: 1,
+            desktop_agents: desktopAgents.map((a) => ({
+              id: a.id,
+              name: a.name,
+              display_name: a.displayName,
+              bundle_aliases: a.bundleAliases,
+              bundle_ids: a.bundleIds,
+              framework: a.framework,
+              proxy_flag_supported: a.proxyFlagSupported,
+              installed: a.installed,
+              bundle_path: a.bundlePath,
+              bundle_id: a.bundleId,
+              ...(a.notes ? { notes: a.notes } : {}),
+            })),
+            cli_agents: cliAgents.map((c) => ({
+              id: c.id,
+              command: c.command,
+              display_name: c.displayName,
+              shell_alias: c.shellAlias,
+              provider_hint: c.providerHint,
+              supports_warp: c.supportsWarp,
+              installed: c.installed,
+              binary_path: c.binaryPath,
+            })),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      console.log('Desktop apps:');
+      for (const a of desktopAgents) {
+        console.log(
+          `  ${a.installed ? '✓' : '·'} ${a.displayName} [${a.framework}${a.proxyFlagSupported ? ', --proxy-server' : ', CA/env'}]${a.bundlePath ? ` -> ${a.bundlePath}` : ''}`,
+        );
+      }
+      console.log('CLI agents:');
+      for (const c of cliAgents) {
+        console.log(`  ${c.installed ? '✓' : '·'} ${c.command} (${c.shellAlias})${c.binaryPath ? ` -> ${c.binaryPath}` : ''}`);
+      }
+    }
+    return;
+  }
   if (argv[0] !== undefined && !argv[0].startsWith('-') && argv[0] !== 'warp') {
     console.error(`[fiche] unknown command: ${argv[0]}`);
     console.error(
-      '[fiche] supported commands: mcp, providers, models, service, status, shell-init, export, stats, turn-report, calibrate, mmu, warp (run `fiche --help` for usage)',
+      '[fiche] supported commands: mcp, providers, models, agents, service, status, shell-init, export, stats, turn-report, calibrate, mmu, warp (run `fiche --help` for usage)',
     );
     process.exit(2);
   }
@@ -2970,6 +3017,8 @@ async function main(): Promise<void> {
   let warpProvidersSpec: string | undefined;
   let warpAllProviders = false;
   let warpVerbose = false;
+  let warpRelaunch = false;
+  let warpAllowUnwrappedFallback = false;
   const warpRoutes: string[] = [];
   let cliArgv = argv;
   if (argv[0] === 'warp') {
@@ -3035,6 +3084,14 @@ async function main(): Promise<void> {
         warpVerbose = true;
         continue;
       }
+      if (a === '--relaunch') {
+        warpRelaunch = true;
+        continue;
+      }
+      if (a === '--allow-unwrapped-fallback') {
+        warpAllowUnwrappedFallback = true;
+        continue;
+      }
       if (a === '--port') {
         const spec = warpArgv[i + 1];
         warpPortOverride = parseStrictPortArg(spec, 'warp');
@@ -3087,6 +3144,8 @@ async function main(): Promise<void> {
       providers: warpProviders,
       verbose: warpVerbose,
       app: resolvedWarpApp,
+      relaunch: warpRelaunch,
+      allowUnwrappedFallback: warpAllowUnwrappedFallback,
     }).launch(warpCommand);
     return;
   }

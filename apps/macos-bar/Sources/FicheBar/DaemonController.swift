@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import FicheBarCore
 import Foundation
 
 @_silgen_name("proc_pidpath")
@@ -311,7 +312,7 @@ final class DaemonController: ObservableObject {
         {
           "ok": true,
           "name": "fiche",
-          "version": "0.20.1",
+          "version": "0.0.0-preview",
           "pid": 17130,
           "host": "127.0.0.1",
           "port": 47821,
@@ -1871,21 +1872,27 @@ final class DaemonController: ObservableObject {
         }
     }
 
-    nonisolated static let supportedCLICatalog: [(command: String, name: String, provider: String)] = [
-        ("claude", "Claude Code", "Anthropic"),
-        ("codex", "OpenAI Codex", "OpenAI"),
-        ("ribhu", "Ribhu", "Multi"),
-        ("kimi", "Kimi Code", "Kimi / Moonshot"),
-        ("agy", "Antigravity CLI", "Google / Multi"),
-        ("gemini", "Gemini CLI", "Google"),
-        ("opencode", "OpenCode", "Multi"),
-        ("cursor-agent", "Cursor Agent", "Multi"),
-        ("amp", "Amp", "Multi"),
-        ("pi", "Pi Agent", "Multi"),
-        ("aider", "Aider", "Multi"),
-    ]
+    nonisolated private static let allowedCLICommands: Set<String> = Set(BuiltinAgentCatalog.cliAgents.map(\.command))
 
-    nonisolated private static let allowedCLICommands: Set<String> = Set(supportedCLICatalog.map(\.command))
+    nonisolated private static func resolveCatalogForDiscovery() async -> (
+        desktop: [CatalogDesktopAgent],
+        cli: [CatalogCliAgent]
+    ) {
+        let nodePath = await resolveNodeBinary()
+        if let exe = await resolveFicheExecutable(nodePath: nodePath) {
+            let cmd = await runFicheCommand(arguments: ["agents", "--json"], port: 47_821, timeoutSeconds: 5)
+            let _ = exe
+            if cmd.exitCode == 0,
+               let data = extractJSONObjectData(from: cmd.stdout),
+               let parsed = try? JSONDecoder().decode(AgentCatalogResponse.self, from: data),
+               !parsed.desktopAgents.isEmpty,
+               !parsed.cliAgents.isEmpty
+            {
+                return (parsed.desktopAgents, parsed.cliAgents)
+            }
+        }
+        return (BuiltinAgentCatalog.desktopAgents, BuiltinAgentCatalog.cliAgents)
+    }
 
     nonisolated static func isExecutableRegularFile(_ path: String) -> Bool {
         var isDir: ObjCBool = false
@@ -2087,24 +2094,8 @@ final class DaemonController: ObservableObject {
         autoWrap: Bool,
         loginAgent: Bool
     ) {
-        let candidates = [
-            "Antigravity",
-            "Antigravity IDE",
-            "Cursor",
-            "Claude",
-            "Windsurf",
-            "Visual Studio Code",
-            "Visual Studio Code - Insiders",
-            "Zed",
-            "OpenCode",
-            "ChatGPT",
-            "Codex",
-            "DeepSeek Harness",
-            "Kimi Code",
-            "MiniMax Code",
-            "Cline",
-            "Runic",
-        ]
+        let catalog = await resolveCatalogForDiscovery()
+        let activeCLICommands = Set(catalog.cli.map(\.command))
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         let userApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
@@ -2118,7 +2109,7 @@ final class DaemonController: ObservableObject {
             ppidOf[proc.pid] = proc.ppid
             if isWarpProcess(tokens: proc.tokens) {
                 warpPids.insert(proc.pid)
-                if let cliTarget = findWarpCLITarget(tokens: proc.tokens), allowedCLICommands.contains(cliTarget) {
+                if let cliTarget = findWarpCLITarget(tokens: proc.tokens), activeCLICommands.contains(cliTarget) {
                     cliWarpAttachedCounts[cliTarget, default: 0] += 1
                 }
             }
@@ -2135,27 +2126,32 @@ final class DaemonController: ObservableObject {
             return false
         }
 
-        // Discover desktop apps and inspect live process attachment state.
+        // Discover desktop apps from unified catalog and inspect live process attachment state.
         var apps: [DiscoveredDesktopApp] = []
-        for name in candidates {
-            let sysPath = "/Applications/\(name).app"
-            let usrPath = "\(userApps)/\(name).app"
-            let bundlePath: String
-            if fm.fileExists(atPath: "\(sysPath)/Contents/Info.plist") {
-                bundlePath = sysPath
-            } else if fm.fileExists(atPath: "\(usrPath)/Contents/Info.plist") {
-                bundlePath = usrPath
-            } else {
-                continue
+        for entry in catalog.desktop {
+            let name = entry.name
+            var bundlePath: String?
+            for alias in (entry.bundleAliases.isEmpty ? [name] : entry.bundleAliases) {
+                let sysPath = "/Applications/\(alias).app"
+                let usrPath = "\(userApps)/\(alias).app"
+                if fm.fileExists(atPath: "\(sysPath)/Contents/Info.plist") {
+                    bundlePath = sysPath
+                    break
+                } else if fm.fileExists(atPath: "\(usrPath)/Contents/Info.plist") {
+                    bundlePath = usrPath
+                    break
+                }
             }
+            guard let resolvedBundlePath = bundlePath else { continue }
 
-            let hasCodexFramework = fm.fileExists(atPath: "\(bundlePath)/Contents/Frameworks/Codex Framework.framework")
-            let isElectron = fm.fileExists(atPath: "\(bundlePath)/Contents/Frameworks/Electron Framework.framework")
+            let hasCodexFramework = fm.fileExists(atPath: "\(resolvedBundlePath)/Contents/Frameworks/Codex Framework.framework")
+            let hasElectronResources = fm.fileExists(atPath: "\(resolvedBundlePath)/Contents/Frameworks/Electron Framework.framework")
                 || hasCodexFramework
-                || fm.fileExists(atPath: "\(bundlePath)/Contents/Resources/app.asar")
-                || fm.fileExists(atPath: "\(bundlePath)/Contents/Resources/app.asar.unpacked")
-            let displayName = (name == "ChatGPT" && hasCodexFramework) ? "ChatGPT (Codex)" : name
-            let mainPrefix = "\(bundlePath)/Contents/MacOS/"
+                || fm.fileExists(atPath: "\(resolvedBundlePath)/Contents/Resources/app.asar")
+                || fm.fileExists(atPath: "\(resolvedBundlePath)/Contents/Resources/app.asar.unpacked")
+            let isElectron = entry.proxyFlagSupported && (entry.framework == "electron" || entry.framework == "codex" || hasElectronResources)
+            let displayName = (name == "ChatGPT" && hasCodexFramework) ? "ChatGPT (Codex)" : entry.displayName
+            let mainPrefix = "\(resolvedBundlePath)/Contents/MacOS/"
 
             var attachedPIDs: [Int32] = []
             var noFlagPIDs: [Int32] = []
@@ -2195,7 +2191,7 @@ final class DaemonController: ObservableObject {
                 id: name,
                 name: name,
                 displayName: displayName,
-                bundlePath: bundlePath,
+                bundlePath: resolvedBundlePath,
                 isElectron: isElectron,
                 attachmentState: state,
                 attachedPIDs: attachedPIDs,
@@ -2255,12 +2251,12 @@ final class DaemonController: ObservableObject {
             if proc.args.contains("/Contents/Frameworks/") || proc.args.contains("/bin/ps ") { continue }
             let base0 = URL(fileURLWithPath: t0).lastPathComponent
             var matchedCmd: String?
-            if allowedCLICommands.contains(base0) {
+            if activeCLICommands.contains(base0) {
                 matchedCmd = base0
             } else if base0 == "node" || base0 == "bun" || base0 == "deno" {
                 if let script = resolveRuntimeScriptInfo(tokens: proc.tokens) {
                     let base1 = URL(fileURLWithPath: script.token).lastPathComponent
-                    if allowedCLICommands.contains(base1) {
+                    if activeCLICommands.contains(base1) {
                         matchedCmd = base1
                     }
                 }
@@ -2270,7 +2266,7 @@ final class DaemonController: ObservableObject {
             }
         }
 
-        let clis = supportedCLICatalog.map { entry in
+        let clis = catalog.cli.map { entry in
             var foundPath: String?
             for dir in uniqueDirs {
                 let candidate = "\(dir)/\(entry.command)"
@@ -2281,9 +2277,9 @@ final class DaemonController: ObservableObject {
             }
             return DiscoveredCLIAgent(
                 id: entry.command,
-                name: entry.name,
+                name: entry.displayName,
                 command: entry.command,
-                provider: entry.provider,
+                provider: entry.providerHint,
                 installed: foundPath != nil,
                 binaryPath: foundPath,
                 attachedCount: cliWarpAttachedCounts[entry.command, default: 0],
@@ -2808,6 +2804,29 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    func focusOrOpenDesktopApp(_ appName: String) {
+        guard !isPreview else { return }
+        guard !Self.hasControlChars(appName) else {
+            actionError = "Invalid desktop app name."
+            return
+        }
+        actionError = nil
+        let targetLower = appName.lowercased()
+        let discovered = discoveredDesktopApps.first(where: { $0.name == appName })
+        let knownPIDs = Set((discovered?.attachedPIDs ?? []) + (discovered?.directPIDs ?? []))
+        if let running = NSWorkspace.shared.runningApplications.first(where: { app in
+            if knownPIDs.contains(app.processIdentifier) { return true }
+            let bundleBase = app.bundleURL?.deletingPathExtension().lastPathComponent.lowercased()
+            let localized = app.localizedName?.lowercased()
+            return bundleBase == targetLower || localized == targetLower
+        }) {
+            _ = running.activate(options: [])
+            showTransientNotice("Focused \(appName)")
+            return
+        }
+        launchDesktopAppViaFiche(appName)
+    }
+
     func relaunchDesktopAppViaFiche(_ appName: String) {
         guard !isPreview else { return }
         guard !Self.hasControlChars(appName) else {
@@ -2825,7 +2844,7 @@ final class DaemonController: ObservableObject {
             return bundleBase == targetLower || localized == targetLower
         }
         if matching.isEmpty {
-            launchDesktopAppViaFiche(appName)
+            launchDesktopAppViaFiche(appName, relaunch: true)
             return
         }
 
@@ -2848,11 +2867,11 @@ final class DaemonController: ObservableObject {
                 self.refreshAgentDiscovery()
                 return
             }
-            self.launchDesktopAppViaFiche(appName)
+            self.launchDesktopAppViaFiche(appName, relaunch: true)
         }
     }
 
-    func launchDesktopAppViaFiche(_ appName: String) {
+    func launchDesktopAppViaFiche(_ appName: String, relaunch: Bool = false) {
         guard !isPreview else { return }
         guard !Self.hasControlChars(appName) else {
             actionError = "Invalid desktop app name."
@@ -2926,13 +2945,15 @@ final class DaemonController: ObservableObject {
             errSource.resume()
 
             let process = Process()
+            var warpArgs = ["warp", "--app", appName]
+            if relaunch { warpArgs.append("--relaunch") }
             switch exe {
             case .binary(let bin):
                 process.executableURL = URL(fileURLWithPath: bin)
-                process.arguments = ["warp", "--app", appName]
+                process.arguments = warpArgs
             case .nodeScript(let node, let script):
                 process.executableURL = URL(fileURLWithPath: node)
-                process.arguments = [script, "warp", "--app", appName]
+                process.arguments = [script] + warpArgs
             }
 
             var env = ProcessInfo.processInfo.environment
