@@ -483,6 +483,38 @@ export function isMisresolvedModelId(model: string | null | undefined): boolean 
   );
 }
 
+/** Ids that are OpenAI's own, for which DEFAULT_GPT_PROFILE is the family
+ *  fallback rather than another provider's formula. Mirrors
+ *  isAutoCacheOpenAIModel() in pricing.ts. */
+const OPENAI_FAMILY_ID = /^(?:gpt-|o[134](?=[-.0-9]|$))/;
+
+/**
+ * True when this id's profile price ratios (cacheReadRate, cacheWriteRate,
+ * outputRate) are its OWN family's: an operator-declared INKLING_GPT_PROFILES
+ * entry, a measured Gemini profile, a Claude profile, a built-in rule, or
+ * DEFAULT_GPT_PROFILE for an OpenAI id.
+ *
+ * False when resolveGptProfile() would only reach DEFAULT_GPT_PROFILE for a
+ * non-OpenAI id (`gemini-flash-worker-agy`, `deepseek-v4`, `mystery-model-9`):
+ * those ratios are OpenAI's list-price ratios, so pricing must treat the model
+ * as unpriced instead of substituting them. Unlike isMisresolvedModelId(), a
+ * calibration profile does not count here: calibration measures reading, not
+ * price, and its profile inherits the base profile's (possibly foreign) rates.
+ */
+export function hasOwnPricingProfile(model: string | null | undefined): boolean {
+  const m = (model ?? '').toLowerCase().replace(/\[[^\]]*\]/g, '').trim();
+  if (!m) return false;
+  if (hasDeclaredProfile(m)) return true;
+  const ids = candidateIds(m);
+  // Gemini 4 unmeasured codenames (hydrogen, carbon, neon) fall through to
+  // GEMINI_PROFILE's 0.25x read rate blind if checked via hasGeminiMeasuredProfile;
+  // let profileRates() consult prices.generated.ts (or return unpriced) instead.
+  if (ids.some((id) => /^gemini-4-(?:hydrogen|carbon|neon)(?:[-@.:]|$)/.test(id))) return false;
+  if (ids.some(hasGeminiMeasuredProfile)) return true;
+  if (ids.some((id) => resolveBuiltin(id) !== DEFAULT_GPT_PROFILE)) return true;
+  return ids.some((id) => OPENAI_FAMILY_ID.test(id));
+}
+
 function resolveBuiltin(m: string): GptModelProfile {
   // Claude first, and by whole-id match rather than a rule in the table below:
   // Anthropic geometry and pixel billing differ from GPT's, so a Claude model

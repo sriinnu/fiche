@@ -10,12 +10,15 @@
  *  - `legacy` (default): the values inkling has always used. Profile fields
  *    for the savings math; Anthropic's 5-minute-tier ratios (1.25x write,
  *    0.1x read) for the gate, whatever the model. These are NOT the official
- *    per-model prices (Opus 5.5 reads at 0.05x).
+ *    per-model prices (Opus 5.5 reads at 0.05x). A model whose only profile
+ *    is the OpenAI fallback (DEFAULT_GPT_PROFILE) without being an OpenAI id
+ *    is UNPRICED here too: its ratios would be another provider's.
  *  - `kosha`: the build-time table in prices.generated.ts (first-party rows
  *    of a kosha snapshot; `pnpm prices:gen`). An explicit pricing field in
  *    INKLING_GPT_PROFILES still wins. A model with no sane row is UNPRICED:
- *    the gate passes it through untouched, the savings math falls back to the
- *    profile and reports the source as unpriced.
+ *    the gate passes it through untouched, the savings math gives it no
+ *    weighted or USD credit, and payback gates refuse rewrites of bytes the
+ *    upstream already cached. No profile ratios are substituted.
  *
  * Kosha mode also reads the snapshot's TTL write tiers, long-context bands and
  * dated changes through a {@link PriceContext}: the cache TTL the request
@@ -30,7 +33,7 @@
 
 import { CACHE_CREATE_RATE, CACHE_READ_RATE } from './baseline.js';
 import { readBrandEnv } from './env.js';
-import { envPricingOverride, resolveGptProfile } from './gpt-model-profiles.js';
+import { envPricingOverride, hasOwnPricingProfile, resolveGptProfile } from './gpt-model-profiles.js';
 import { normalizeModelId } from './price-id.js';
 import { PRICES, PRICE_ALIASES, PRICE_SNAPSHOT, type PriceRow } from './prices.generated.js';
 
@@ -173,7 +176,15 @@ function legacyTtlWriteRate(profileWrite: number | undefined, ttlSec: number | u
   return baseWrite;
 }
 
-function profileRates(model: string | undefined, ttlSec?: number): PriceRates {
+function profileRates(model: string | undefined, ttlSec?: number): PriceRates | null {
+  // Never price a model with another provider's formula: an id whose profile
+  // is only DEFAULT_GPT_PROFILE's OpenAI fallback has no own-family profile.
+  // If it has a verified row in the built-in kosha price table (e.g.
+  // gemini-2.5-pro, deepseek-chat), use those published ratios in legacy mode;
+  // otherwise it is unpriced.
+  if (!hasOwnPricingProfile(model)) {
+    return ratesFromRow(effectiveRow(priceRowFor(model), { ttlSec }), ttlSec) ?? null;
+  }
   const profile = resolveGptProfile(model);
   return {
     read: profile.cacheReadRate,
@@ -206,31 +217,73 @@ function koshaRates(model: string | undefined, ctx: PriceContext = {}): { rates:
   const fromRow = ratesFromRow(effectiveRow(priceRowFor(model), ctx), ctx.ttlSec);
   if (!env) return fromRow ? { rates: fromRow, source: 'kosha' } : undefined;
   const base = fromRow ?? profileRates(model);
-  return {
-    rates: {
-      read: env.cacheReadRate ?? base.read,
-      write: env.cacheWriteRate ?? base.write,
-      output: env.outputRate ?? base.output,
-    },
-    source: 'env',
-  };
+  const read = env.cacheReadRate ?? base?.read;
+  const write = env.cacheWriteRate ?? base?.write;
+  const output = env.outputRate ?? base?.output;
+  if (read === undefined || write === undefined || output === undefined) {
+    return fromRow ? { rates: fromRow, source: 'kosha' } : undefined;
+  }
+  return { rates: { read, write, output }, source: 'env' };
+}
+
+/** A model's ratios and where they come from, or `priced: false` when no
+ *  trustworthy source exists. Unpriced models get no weighted-token or USD
+ *  credit, and no cache-invalidating rewrite may be authorized on their behalf. */
+export type ResolvedPricing =
+  | { readonly priced: true; readonly source: Exclude<PriceSource, 'unpriced'>; readonly rates: PriceRates }
+  | { readonly priced: false; readonly source: 'unpriced'; readonly rates: null };
+
+const UNPRICED: ResolvedPricing = Object.freeze({ priced: false, source: 'unpriced', rates: null });
+
+/**
+ * Ratios for a model under the active mode:
+ *  - kosha: the snapshot row (env fields override), else unpriced.
+ *  - legacy: the model's own-family profile ratios, else unpriced.
+ * Neither mode substitutes another provider's ratios: an id that only reaches
+ * DEFAULT_GPT_PROFILE without being an OpenAI id is unpriced in both.
+ */
+export function resolvePricing(model: string | undefined, ctx?: PriceContext): ResolvedPricing {
+  if (priceMode() === 'kosha') {
+    const k = koshaRates(model, ctx);
+    if (!k) return UNPRICED;
+    return { priced: true, source: k.source as Exclude<PriceSource, 'unpriced'>, rates: k.rates };
+  }
+  const rates = profileRates(model, ctx?.ttlSec);
+  return rates ? { priced: true, source: 'legacy', rates } : UNPRICED;
 }
 
 /** Where this model's savings ratios come from under the active mode. */
 export function priceSourceFor(model: string | undefined): PriceSource {
-  if (priceMode() === 'legacy') return 'legacy';
-  return koshaRates(model)?.source ?? 'unpriced';
+  return resolvePricing(model).source;
 }
 
-/** Ratios for a model as the savings math prices it. In kosha mode an
- *  unpriced model falls back to its profile; check {@link priceSourceFor}
- *  before presenting that number as a measured saving. */
-export function resolvePriceRates(model: string | undefined, ctx?: PriceContext): PriceRates {
-  if (priceMode() === 'kosha') {
-    const k = koshaRates(model, ctx);
-    if (k) return k.rates;
+/** True when the model has ratios of its own under the active mode. */
+export function isPricedModel(model: string | undefined): boolean {
+  return resolvePricing(model).priced;
+}
+
+/** Ratios for a model, or null when it is unpriced ({@link resolvePricing}).
+ *  Callers decide explicitly what an unknown price means for them: no credit
+ *  in accounting, no authorization in a payback gate. */
+export function resolvePriceRates(model: string | undefined, ctx?: PriceContext): PriceRates | null {
+  return resolvePricing(model, ctx).rates;
+}
+
+/** Thrown by {@link requirePriceRates} when accounting reaches an unpriced model. */
+export class UnpricedModelError extends Error {
+  constructor(readonly model: string | undefined) {
+    super(`fiche: no verified price ratios for model ${JSON.stringify(model ?? null)}; ` +
+      'weighted accounting must check isPricedModel() first');
+    this.name = 'UnpricedModelError';
   }
-  return profileRates(model, ctx?.ttlSec);
+}
+
+/** Ratios for accounting code whose caller has already checked
+ *  {@link isPricedModel}. Throws rather than inventing a number. */
+export function requirePriceRates(model: string | undefined, ctx?: PriceContext): PriceRates {
+  const rates = resolvePriceRates(model, ctx);
+  if (!rates) throw new UnpricedModelError(model);
+  return rates;
 }
 
 /** Ratios the image/text gate in transform.ts prices with, or null when the

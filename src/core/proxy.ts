@@ -4,8 +4,15 @@
  */
 
 import { readBrandEnv } from './env.js';
+import { assignSessionCohort, normalizeHoldoutPct, type Cohort } from './holdout.js';
 import { markCacheDead, noteCacheOutcome, noteRollingCacheHealth, responseLeftNoCache } from './session-state.js';
-import { transformRequest, type TransformOptions, type TransformInfo } from './transform.js';
+import {
+  sha8,
+  transformRequest,
+  type ClientSessionSource,
+  type TransformOptions,
+  type TransformInfo,
+} from './transform.js';
 import { isClaudeModel, transformOpenAIChatCompletions, transformOpenAIResponses } from './openai.js';
 import {
   isAnthropicMessagesPath,
@@ -44,9 +51,17 @@ import {
   type ProviderId,
   type UpstreamRegistry,
 } from './upstream-hosts.js';
-import { shouldImageModel } from './reader-tier.js';
+import { imagingDecision, type ImagingDecision } from './reader-tier.js';
+import { noteImagingOutcome } from './imaging-health.js';
+import {
+  classifyBaselineSource,
+  classifyOutcomes,
+  resolveScope,
+  type FicheScope,
+} from './outcome.js';
+import { recordOutboundPrefixChange, type PrefixWire } from './prefix-attribution.js';
 import { resolveTextHygieneMode } from './text-hygiene.js';
-import { resolvePriceRates } from './pricing.js';
+import { gateRatesFor, isPricedModel, priceMode, priceSourceFor, resolvePriceRates } from './pricing.js';
 
 export {
   parseTrustAdjacentToolRounds,
@@ -155,6 +170,10 @@ export interface ProxyConfig {
   fetch?: typeof globalThis.fetch;
   /** Optional Edge Runtime hook (`ctx.waitUntil`) to keep async telemetry alive past response return. */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /** Bold B: deterministic percentage (`0..50`, default `0`) of sessions routed as untouched control holdouts. */
+  holdoutPct?: number;
+  /** Bold B: optional hash seed for deterministic cohort assignment. */
+  holdoutSeed?: string;
 }
 
 export interface ProxyEvent {
@@ -939,6 +958,83 @@ function normalizeUsage(raw: unknown): Usage | undefined {
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Derive a stable pre-transform session key for deterministic cohort holdout assignment. */
+async function extractPreHoldoutSessionKey(
+  bodyBytes: Uint8Array,
+  clientSessionId?: string,
+  clientSessionSource?: ClientSessionSource,
+): Promise<string | undefined> {
+  const explicit = clientSessionId?.trim();
+  if (explicit) {
+    const prefix =
+      clientSessionSource === 'fiche-header'
+        ? 'fs:'
+        : clientSessionSource === 'deepseek-harness-header'
+          ? 'ds:'
+          : 'cc:';
+    return sha8(`${prefix}${explicit}`);
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const raw = parsed as Record<string, unknown>;
+    const reqObj =
+      raw.request && typeof raw.request === 'object' && !Array.isArray(raw.request)
+        ? (raw.request as Record<string, unknown>)
+        : raw;
+
+    const texts: string[] = [];
+    const pushContent = (content: unknown): void => {
+      if (typeof content === 'string') {
+        texts.push(content);
+      } else if (Array.isArray(content)) {
+        for (const blk of content) {
+          if (blk && typeof blk === 'object') {
+            const b = blk as Record<string, unknown>;
+            if (typeof b.text === 'string') texts.push(b.text);
+          }
+        }
+      }
+    };
+
+    if (Array.isArray(reqObj.messages)) {
+      for (const m of reqObj.messages) {
+        if (!m || typeof m !== 'object') continue;
+        if ((m as { role?: unknown }).role !== 'user') break;
+        pushContent((m as { content?: unknown }).content);
+      }
+    } else if (Array.isArray(reqObj.contents)) {
+      for (const c of reqObj.contents) {
+        if (!c || typeof c !== 'object') continue;
+        if ((c as { role?: unknown }).role === 'model') break;
+        const parts = (c as { parts?: unknown }).parts;
+        if (Array.isArray(parts)) {
+          for (const p of parts) {
+            if (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string') {
+              texts.push((p as { text: string }).text);
+            }
+          }
+        }
+      }
+    } else if (typeof reqObj.input === 'string') {
+      texts.push(reqObj.input);
+    } else if (Array.isArray(reqObj.input)) {
+      for (const item of reqObj.input) {
+        if (!item || typeof item !== 'object') continue;
+        if ((item as { role?: unknown }).role === 'user') {
+          pushContent((item as { content?: unknown }).content);
+          break;
+        }
+      }
+    }
+    const anchor = texts.join('\n').trim().slice(0, 4096);
+    if (!anchor) return undefined;
+    return sha8(anchor);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Event info for a request forwarded untouched because the transform threw. */
@@ -2179,6 +2275,8 @@ let responseContentType: string | undefined;
     let reqBodySha256: string | undefined;
     // Set once the transform returns; read by fire() at event time.
     let transformMs: number | undefined;
+    // True only when upstream actually received Fiche-rendered images on this request.
+    let requestImagedUpstream = false;
     // Why the baseline count_tokens probe failed (status + upstream error), if it did.
     let baselineProbeError: string | undefined;
     const fetchImpl = config.fetch ?? globalThis.fetch;
@@ -2260,6 +2358,9 @@ let responseContentType: string | undefined;
             info.baselineProbeStatus = 'ok';
           }
           if (threadContinue) info.threadContinue = true;
+        }
+        if (info && !info.baselineSource) {
+          info.baselineSource = classifyBaselineSource(info);
         }
         // The Messages compatibility response exposes Anthropic's disjoint
         // usage buckets to the client. Dashboard accounting still needs the
@@ -2696,17 +2797,41 @@ let responseContentType: string | undefined;
             pathname: url.pathname,
             upstream: resolvedOpenAIUpstream,
           });
-          // Allowlisted models image, except weak or unmeasured readers (Claude
-          // 5.5, Grok, Gemini 4 hydrogen/carbon, DeepSeek, Kimi, GLM, MiniMax),
-          // which stay text unless INKLING_FORCE_IMAGES=1. When compression is not
-          // switched off, weak/text-only/third-party models still receive
-          // prefix-safe deterministic text hygiene (`imageCompress: false`).
-          const imageThisRequest =
-            transformOpts?.stageToggles?.optical !== false &&
-            shouldImageModel(routeModel, modelOk);
-          const hygieneForcedOn = resolveTextHygieneMode(transformOpts?.textHygiene) === 'on';
+          // Opting a model in enables hygiene; only measured or calibrated readers
+          // (or FICHE_FORCE_IMAGES=1, unless upstream is rejecting images) receive images.
+          const imgDecision: ImagingDecision =
+            transformOpts?.stageToggles?.optical === false
+              ? { tier: 'text', reason: 'not_in_scope', image: false }
+              : imagingDecision(routeModel, modelOk);
+          const imageThisRequest = imgDecision.image;
+          const hygieneMode = resolveTextHygieneMode(transformOpts?.textHygiene);
+          const hygieneForcedOn = hygieneMode === 'on';
           const familyInScope = modelOk || isInConfiguredModelBases(routeModel);
-          const killSwitchOff = transformOpts?.compress === false || (!familyInScope && !hygieneForcedOn);
+          const hygieneEligible = familyInScope || hygieneForcedOn;
+          const requestScope: FicheScope = resolveScope({
+            compressEnabled: transformOpts?.compress !== false,
+            imageThisRequest,
+            hygieneEligible,
+          });
+          // familyInScope keeps deterministic first-sight text hygiene available for
+          // configured model families even when isMisresolvedModelId blocks optical
+          // imaging and pricing treats the unpriced id as uncredited / gate-frozen.
+          const holdoutPct = normalizeHoldoutPct(config.holdoutPct);
+          let cohort: Cohort | undefined;
+          let preHoldoutKey: string | undefined;
+          if (holdoutPct > 0 && transformOpts?.compress !== false && hygieneEligible) {
+            preHoldoutKey = await extractPreHoldoutSessionKey(
+              bridgeBody,
+              validatedClientSessionId,
+              validatedClientSessionSource,
+            );
+            cohort = assignSessionCohort(preHoldoutKey, {
+              pct: holdoutPct,
+              seed: config.holdoutSeed,
+            });
+          }
+          const isHoldout = cohort === 'holdout';
+          const killSwitchOff = transformOpts?.compress === false || !hygieneEligible || isHoldout;
           const effectiveOpts = killSwitchOff
             ? { ...transformOpts, compress: false, explicitPromptCacheBreakpoints: allowBreakpoints }
             : imageThisRequest
@@ -2755,8 +2880,9 @@ let responseContentType: string | undefined;
             }
           }
           transformMs = Date.now() - tTransform;
-          // CloudCode PA (`/v1internal:*`) has no `:countTokens` endpoint, and
-          // text-hygiene-only turns already have exact local token deltas.
+          // CloudCode PA (`/v1internal:*`) has no live `:countTokens` probe
+          // wired here yet; text-hygiene turns record local o200k / char
+          // estimates via `baseline_source` instead of claiming exact counts.
           if (
             isGoogle &&
             r.info.compressed &&
@@ -2815,7 +2941,47 @@ let responseContentType: string | undefined;
               r.info.baselineProbeStatus = 'failed';
             }
           }
-          if (!modelOk && !r.info.compressed && r.info.reason !== 'mmu_hydrate') r.info.reason = 'unsupported_model';
+          if (cohort !== undefined) {
+            r.info.cohort = cohort;
+            if (preHoldoutKey && !r.info.sessionKey) {
+              r.info.sessionKey = preHoldoutKey;
+            }
+            if (isHoldout) {
+              r.info.compressed = false;
+              r.info.reason = 'holdout_passthrough';
+            }
+          }
+          if (
+            !r.info.compressed &&
+            r.info.reason !== 'mmu_hydrate' &&
+            r.info.reason !== 'holdout_passthrough' &&
+            r.info.reason !== 'transform_budget_exceeded'
+          ) {
+            if (requestScope === 'out_of_scope') {
+              r.info.reason = 'unsupported_model';
+            } else if (requestScope === 'hygiene_only') {
+              r.info.reason = imgDecision.reason === 'upstream_rejected'
+                ? 'upstream_rejected'
+                : hygieneMode === 'off'
+                  ? 'image_disabled'
+                  : 'hygiene_no_change';
+            }
+          }
+          const unpricedGate =
+            priceMode() === 'kosha' &&
+            routeModel !== undefined &&
+            gateRatesFor(routeModel) === null;
+          const outcomes = classifyOutcomes(r.info, {
+            scope: requestScope,
+            imagingDecision: imgDecision.reason,
+            hygieneMode,
+            unpricedGate,
+          });
+          r.info.scope = requestScope;
+          r.info.opticalOutcome = outcomes.opticalOutcome;
+          r.info.hygieneOutcome = outcomes.hygieneOutcome;
+          r.info.priced = routeModel ? isPricedModel(routeModel) : false;
+          r.info.priceSource = priceSourceFor(routeModel);
           bodyOut = r.body as unknown as BodyInit; // TS narrows Uint8Array away from BodyInit
           info = r.info;
           reqBodyBytes = r.body;
@@ -2859,6 +3025,31 @@ let responseContentType: string | undefined;
             }
           }
 
+          // Attribute prefix changes only for requests that pass the size guard
+          // and are actually forwarded upstream.
+          const prefixWire: PrefixWire = isGoogle
+            ? 'google'
+            : (isMessages && !bridgedGptMessages && !bridgedChatMessages)
+              ? 'anthropic'
+              : (bridgedChatMessages || isOpenAIChat)
+                ? 'openai_chat'
+                : 'openai_responses';
+          const prefixAttr = recordOutboundPrefixChange({
+            sessionKey: r.info.sessionKey ?? r.info.firstUserSha8,
+            threadKey: r.info.firstUserSha8,
+            wire: prefixWire,
+            inbound: bridgeBody,
+            outbound: r.body,
+          });
+          r.info.prefixAttribution = prefixAttr.attribution;
+          if (prefixAttr.reason) r.info.prefixUnknownReason = prefixAttr.reason;
+          if (prefixAttr.outboundFirstChange) {
+            r.info.prefixFirstChangeSection = prefixAttr.outboundFirstChange.section;
+            if (prefixAttr.outboundFirstChange.index !== undefined) {
+              r.info.prefixFirstChangeIndex = prefixAttr.outboundFirstChange.index;
+            }
+          }
+          requestImagedUpstream = Boolean(r.info.compressed && (r.info.imageCount ?? 0) > 0);
           // Probes go to the configured Anthropic upstream with the host's keys; a
           // followed request's prompt must not be copied there.
           if (isMessages && messagesAnthropic && !follow) {
@@ -3182,6 +3373,15 @@ let responseContentType: string | undefined;
     }
 
     const finalUpstreamRes = upstreamRes;
+    if (
+      requestModel &&
+      (isAnthropicMessagesRoute || isGoogle || isOpenAIChatWire || isOpenAIResponsesWire || bridgedGptMessages || bridgedChatMessages)
+    ) {
+      noteImagingOutcome(requestModel, {
+        imaged: requestImagedUpstream,
+        status: finalUpstreamRes.status,
+      });
+    }
     const firstByteMs = Date.now() - t0;
     const keepUndecodedEncoding = finalUpstreamRes.headers.has('x-fiche-undecoded-encoding');
     responseContentType = finalUpstreamRes.headers.get('content-type') ?? undefined;
@@ -3286,6 +3486,9 @@ let responseContentType: string | undefined;
             promptTokens: totalIn,
             ttlSec: cc1h > 0 ? 3600 : 300,
           });
+          // Unpriced (null): the breaker's regret term falls back to its own
+          // documented scale (session-state.ts). It only decides when to STOP
+          // rewriting; it never credits savings or authorizes a rewrite.
           noteRollingCacheHealth(
             sessionKey,
             {
@@ -3293,8 +3496,8 @@ let responseContentType: string | undefined;
               cacheCreate1hTokens: cc1h,
               cacheCreate5mTokens: cc5m,
               totalInputTokens: totalIn,
-              writeRate: rates.write,
-              readRate: rates.read,
+              writeRate: rates?.write,
+              readRate: rates?.read,
             },
             requestModel ? { model: requestModel } : undefined,
           );

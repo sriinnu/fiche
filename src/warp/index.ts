@@ -36,7 +36,12 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
 import { CertificateAuthority } from './ca.js';
-import { buildWarpAppArgs, type ResolvedMacApp } from './app-launch.js';
+import {
+  buildWarpAppArgs,
+  findRunningMacAppPids,
+  quitMacAppGracefully,
+  type ResolvedMacApp,
+} from './app-launch.js';
 import { createWarpHandlers } from './connect.js';
 import { isRunnable } from './resolve.js';
 import { parseRoute, routeDestination, type Route } from './route.js';
@@ -241,6 +246,10 @@ export interface WarpRuntimeOptions {
   verbose?: boolean;
   /** Optional resolved macOS desktop `.app` bundle launched via `fiche warp --app`. */
   app?: ResolvedMacApp;
+  /** P6: Gracefully quit an already-running desktop app instance before launching wrapped. */
+  relaunch?: boolean;
+  /** P7: Opt-in fallback to unwrapped launch when local daemon is stopped (default false — always wrap + fail open). */
+  allowUnwrappedFallback?: boolean;
 }
 
 export interface WarpRuntime {
@@ -690,9 +699,11 @@ export function createWarpRuntime(options: WarpRuntimeOptions): WarpRuntime {
       );
     }
     if (options.app) {
-      const modeLabel = options.app.isElectron
-        ? 'Electron (--proxy-server + CA env)'
-        : 'native bundle (CA/proxy env — custom base URL still recommended if TLS-pinned)';
+      const modeLabel = options.app.framework === 'tauri'
+        ? 'Tauri/WebKit bundle (CA/proxy env)'
+        : (options.app.proxyFlagSupported ?? options.app.isElectron)
+          ? 'Electron (--proxy-server + CA env)'
+          : 'native bundle (CA/proxy env — custom base URL still recommended if TLS-pinned)';
       console.error(`[fiche] warp app → ${options.app.appName} [${modeLabel}] → ${options.app.appPath}`);
     } else {
       console.error(`[fiche] warp exec → ${augmentWrappedCommand(command).join(' ')}`);
@@ -731,18 +742,49 @@ export function createWarpRuntime(options: WarpRuntimeOptions): WarpRuntime {
       process.exit(2);
     }
     void (async () => {
+      const allowUnwrapped =
+        options.allowUnwrappedFallback === true ||
+        /^(1|true|yes|on)$/i.test((readBrandEnv('WARP_UNWRAPPED_IF_DOWN') ?? '').trim());
       if (explicitRoutes.length === 0 && !(await isLocalDaemonReachable(port))) {
         const targetLabel = options.app ? options.app.appName : command.join(' ');
+        if (allowUnwrapped) {
+          console.error(
+            `[fiche] daemon on 127.0.0.1:${port} is not running — launching ${targetLabel} directly (unwrapped)`,
+          );
+          const directEnv: NodeJS.ProcessEnv = { ...process.env };
+          const directCmd = options.app ? [options.app.executablePath, ...command] : command;
+          const launchedAt = options.app ? Date.now() : undefined;
+          const child = spawnResolved(directCmd, directEnv);
+          wireChildLifecycle(child, directCmd[0]!, undefined, launchedAt);
+          return;
+        }
         console.error(
-          `[fiche] daemon on 127.0.0.1:${port} is not running — launching ${targetLabel} directly (unwrapped)`,
+          `[fiche] daemon on 127.0.0.1:${port} is not running — launching ${targetLabel} wrapped anyway (requests fail open until daemon starts)`,
         );
-        const directEnv: NodeJS.ProcessEnv = { ...process.env };
-        const directCmd = options.app ? [options.app.executablePath, ...command] : command;
-        const launchedAt = options.app ? Date.now() : undefined;
-        const child = spawnResolved(directCmd, directEnv);
-        wireChildLifecycle(child, directCmd[0]!, undefined, launchedAt);
-        return;
       }
+
+      if (options.app) {
+        const runningPids = findRunningMacAppPids(options.app);
+        if (runningPids.length > 0) {
+          if (options.relaunch) {
+            console.error(
+              `[fiche] warp: quitting running ${options.app.appName} (${runningPids.join(', ')}) before relaunching wrapped...`,
+            );
+            const quitRes = await quitMacAppGracefully(options.app);
+            if (!quitRes.ok) {
+              console.error(
+                `[fiche] warp: error: ${options.app.appName} did not quit in time (remaining pid(s): ${quitRes.remainingPids.join(', ')}); quit it with ⌘Q and retry.`,
+              );
+              process.exit(1);
+            }
+          } else {
+            console.error(
+              `[fiche] warp: note: ${options.app.appName} is already running (pid(s): ${runningPids.join(', ')}); pass --relaunch to quit cleanly and attach the proxy cleanly.`,
+            );
+          }
+        }
+      }
+
       startWrappedLaunch(command);
     })().catch((err) => {
       console.error(`[fiche] warp: ${err instanceof Error ? err.stack : String(err)}`);

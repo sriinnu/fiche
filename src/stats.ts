@@ -14,6 +14,7 @@
 import * as fs from 'node:fs';
 import * as readline from 'node:readline';
 import { isUsableAnthropicBaselineProbe } from './core/baseline.js';
+import { CohortAccumulator, type CohortComparisonSummary } from './core/holdout.js';
 import type { TrackEvent } from './core/tracker.js';
 import { eventLogFiles } from './file-tracker.js';
 
@@ -67,12 +68,71 @@ export interface Summary {
    *  be doing its job. */
   systemShaHist: Map<string, number>;
   unknownTags: Map<string, number>;
-  /** Deterministic prefix-safe text-hygiene token/char savings. */
+  /** Deterministic prefix-safe text-hygiene token/char savings & hydration. */
   textHygieneSavedTokensTotal: number;
   textHygieneSavedCharsTotal: number;
+  hydrationTokensTotal: number;
+  baselineSources: Map<string, number>;
   /** Long-context pricing cliff avoidances. */
   cliffAvoidedEvents: number;
   cliffSavedUsdTotal: number;
+  /** Wave 2: Bold B holdout vs treatment accumulator + E7 per-stage timings & budget trips. */
+  cohortComparison: CohortAccumulator;
+  stageLatencies: Map<string, { values: number[]; seen: number }>;
+  budgetExceededEvents: number;
+}
+
+export interface StageLatencyStats {
+  readonly count: number;
+  readonly p50: number;
+  readonly p95: number;
+  readonly p99: number;
+  readonly max: number;
+}
+
+const STAGE_RESERVOIR_CAP = 512;
+const MAX_STAGE_KEYS = 32;
+
+export function recordStageLatencyMap(
+  map: Map<string, { values: number[]; seen: number }>,
+  stageMs: Record<string, number> | undefined,
+): void {
+  if (!stageMs) return;
+  for (const [k, raw] of Object.entries(stageMs)) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) continue;
+    let bucket = map.get(k);
+    if (!bucket) {
+      if (map.size >= MAX_STAGE_KEYS) continue;
+      bucket = { values: [], seen: 0 };
+      map.set(k, bucket);
+    }
+    bucket.seen += 1;
+    if (bucket.values.length < STAGE_RESERVOIR_CAP) {
+      bucket.values.push(raw);
+    } else {
+      const idx = Math.floor(Math.random() * bucket.seen);
+      if (idx < STAGE_RESERVOIR_CAP) bucket.values[idx] = raw;
+    }
+  }
+}
+
+export function summarizeStageLatencies(
+  map: Map<string, { values: number[]; seen: number }>,
+): Record<string, StageLatencyStats> {
+  const out: Record<string, StageLatencyStats> = {};
+  for (const [stage, bucket] of map) {
+    if (bucket.values.length === 0) continue;
+    const sorted = [...bucket.values].sort((a, b) => a - b);
+    const round1 = (n: number) => Math.round(n * 10) / 10;
+    out[stage] = {
+      count: bucket.seen,
+      p50: round1(percentile(sorted, 50)),
+      p95: round1(percentile(sorted, 95)),
+      p99: round1(percentile(sorted, 99)),
+      max: round1(sorted[sorted.length - 1]!),
+    };
+  }
+  return out;
 }
 
 export function newSummary(): Summary {
@@ -105,8 +165,13 @@ export function newSummary(): Summary {
     unknownTags: new Map(),
     textHygieneSavedTokensTotal: 0,
     textHygieneSavedCharsTotal: 0,
+    hydrationTokensTotal: 0,
+    baselineSources: new Map(),
     cliffAvoidedEvents: 0,
     cliffSavedUsdTotal: 0,
+    cohortComparison: new CohortAccumulator(),
+    stageLatencies: new Map(),
+    budgetExceededEvents: 0,
   };
 }
 
@@ -195,6 +260,12 @@ export function fold(s: Summary, ev: TrackEvent): Summary {
   if (typeof ev.text_hygiene_saved_chars === 'number' && ev.text_hygiene_saved_chars > 0) {
     s.textHygieneSavedCharsTotal += ev.text_hygiene_saved_chars;
   }
+  if (typeof ev.hydration_tokens === 'number' && ev.hydration_tokens > 0) {
+    s.hydrationTokensTotal += ev.hydration_tokens;
+  }
+  if (typeof ev.baseline_source === 'string' && ev.baseline_source.length > 0) {
+    s.baselineSources.set(ev.baseline_source, (s.baselineSources.get(ev.baseline_source) ?? 0) + 1);
+  }
   if (typeof ev.cliff_avoided_at === 'number' && ev.cliff_avoided_at > 0) {
     s.cliffAvoidedEvents++;
     s.cliffSavedUsdTotal += ev.cliff_saved_usd ?? 0;
@@ -247,6 +318,24 @@ export function fold(s: Summary, ev: TrackEvent): Summary {
     for (const t of ev.unknown_static_tags) {
       s.unknownTags.set(t, (s.unknownTags.get(t) ?? 0) + 1);
     }
+  }
+  if (ev.cohort === 'treatment' || ev.cohort === 'holdout') {
+    s.cohortComparison.record({
+      cohort: ev.cohort,
+      sessionKey: (ev as { session_key?: string; first_user_sha8?: string }).session_key
+        ?? (ev as { first_user_sha8?: string }).first_user_sha8,
+      statusOk: ev.status >= 200 && ev.status < 300,
+      hasUsage,
+      inputTokens: actualInput,
+      cacheReadTokens: cacheRead,
+      prefixAttribution: ev.prefix_attribution,
+    });
+  }
+  if (ev.stage_ms) {
+    recordStageLatencyMap(s.stageLatencies, ev.stage_ms);
+  }
+  if (ev.transform_budget_exceeded) {
+    s.budgetExceededEvents++;
   }
 
   return s;
@@ -481,8 +570,13 @@ export function summaryToJson(s: Summary): Record<string, unknown> {
     eventsWithUsage: s.eventsWithUsage,
     textHygieneSavedTokensTotal: s.textHygieneSavedTokensTotal,
     textHygieneSavedCharsTotal: s.textHygieneSavedCharsTotal,
+    hydrationTokensTotal: s.hydrationTokensTotal,
+    baselineSources: topN(s.baselineSources, (v) => v),
     cliffAvoidedEvents: s.cliffAvoidedEvents,
     cliffSavedUsdTotal: s.cliffSavedUsdTotal,
+    cohortComparison: s.cohortComparison.summarize() as CohortComparisonSummary,
+    stageLatencyMs: summarizeStageLatencies(s.stageLatencies),
+    budgetExceededEvents: s.budgetExceededEvents,
     durationP50: percentile(sortedDur, 50),
     durationP95: percentile(sortedDur, 95),
     firstByteP50: percentile(sortedFB, 50),

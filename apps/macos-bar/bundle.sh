@@ -9,7 +9,7 @@
 #   ./bundle.sh --unsigned    # skip code signing (for split CI build jobs)
 #
 # Optional env overrides:
-#   CFBundleShortVersionString  (defaults to version from ../../package.json, or 0.20.1)
+#   CFBundleShortVersionString  (defaults to version from ../../package.json)
 #   CFBundleVersion             (defaults to apps/macos-bar/BUILD_NUMBER, or 1)
 #   SWIFTPM_ARGS                (extra flags passed to swift build, e.g. --disable-sandbox)
 
@@ -53,7 +53,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DEFAULT_VERSION="0.20.1"
+DEFAULT_VERSION=""
 if [[ -f "${REPO_ROOT}/package.json" ]]; then
   PARSED_VER="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/package.json" | head -n 1 || true)"
   if [[ -n "${PARSED_VER}" ]]; then
@@ -62,7 +62,13 @@ if [[ -f "${REPO_ROOT}/package.json" ]]; then
 fi
 
 DEFAULT_BUILD_VERSION="1"
-if [[ -f "${SCRIPT_DIR}/BUILD_NUMBER" ]]; then
+if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  GIT_REV_COUNT="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || true)"
+  if [[ "${GIT_REV_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
+    DEFAULT_BUILD_VERSION="${GIT_REV_COUNT}"
+  fi
+fi
+if [[ "${DEFAULT_BUILD_VERSION}" == "1" && -f "${SCRIPT_DIR}/BUILD_NUMBER" ]]; then
   PARSED_BUILD="$(tr -d '[:space:]' < "${SCRIPT_DIR}/BUILD_NUMBER")"
   if [[ "${PARSED_BUILD}" =~ ^[1-9][0-9]*$ ]]; then
     DEFAULT_BUILD_VERSION="${PARSED_BUILD}"
@@ -73,6 +79,10 @@ if [[ -f "${SCRIPT_DIR}/BUILD_NUMBER" ]]; then
 fi
 
 SHORT_VERSION="${CFBundleShortVersionString:-${DEFAULT_VERSION}}"
+if [[ -z "${SHORT_VERSION}" ]]; then
+  echo "ERROR: Could not determine CFBundleShortVersionString from package.json or env" >&2
+  exit 1
+fi
 BUILD_VERSION="${CFBundleVersion:-${DEFAULT_BUILD_VERSION}}"
 
 if [[ ! "${SHORT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$ ]]; then
@@ -289,17 +299,77 @@ case "${SIGN_MODE}" in
     ;;
 esac
 
+echo "==> Verifying staged bundle ${APP_DIR}..."
+test -x "${APP_DIR}/Contents/MacOS/${APP_NAME}"
+plutil -lint "${APP_DIR}/Contents/Info.plist" >/dev/null
+if [[ "${SIGN_MODE}" != "none" ]]; then
+  codesign --verify --deep --strict "${APP_DIR}"
+fi
+
 if [[ "${INSTALL}" -eq 1 ]]; then
   TARGET_APP="/Applications/${APP_NAME}.app"
-  echo "==> Installing to ${TARGET_APP}..."
-  if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
-    pkill -x "${APP_NAME}" || true
-    sleep 0.4
+  STAGING_APP="/Applications/.${APP_NAME}.app.staging.$$"
+  PREV_APP="/Applications/.${APP_NAME}.app.prev.$$"
+
+  cleanup_swap() {
+    rm -rf "${STAGING_APP}" "${ICONSET_DIR}" 2>/dev/null || true
+  }
+  trap cleanup_swap EXIT
+
+  echo "==> Staging verified ${APP_NAME}.app alongside running bundle..."
+  rm -rf "${STAGING_APP}" "${PREV_APP}"
+  ditto "${APP_DIR}" "${STAGING_APP}"
+  if [[ "${SIGN_MODE}" != "none" ]]; then
+    codesign --verify --deep --strict "${STAGING_APP}"
   fi
-  rm -rf "${TARGET_APP}"
-  ditto "${APP_DIR}" "${TARGET_APP}"
-  echo "==> Launching ${TARGET_APP}..."
-  open -a "${TARGET_APP}"
+
+  # Gracefully quit existing FicheBar only after staging is verified.
+  if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+    osascript -e "tell application \"${APP_NAME}\" to quit" >/dev/null 2>&1 || true
+    for _ in $(seq 1 15); do
+      pgrep -x "${APP_NAME}" >/dev/null 2>&1 || break
+      sleep 0.2
+    done
+    if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+      pkill -x "${APP_NAME}" || true
+      sleep 0.4
+    fi
+  fi
+
+  rollback_app() {
+    echo "ERROR: Newly swapped ${TARGET_APP} failed to launch; rolling back to previous bundle..." >&2
+    rm -rf "${TARGET_APP}"
+    if [[ -d "${PREV_APP}" ]]; then
+      mv "${PREV_APP}" "${TARGET_APP}"
+      open -a "${TARGET_APP}" || true
+    fi
+    exit 1
+  }
+
+  if [[ -d "${TARGET_APP}" ]]; then
+    mv "${TARGET_APP}" "${PREV_APP}"
+  fi
+  if ! mv "${STAGING_APP}" "${TARGET_APP}"; then
+    rollback_app
+  fi
+
+  echo "==> Launching ${TARGET_APP} and verifying readiness..."
+  if ! open -a "${TARGET_APP}"; then
+    rollback_app
+  fi
+  LAUNCHED=0
+  for _ in $(seq 1 25); do
+    if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+      LAUNCHED=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "${LAUNCHED}" -ne 1 ]]; then
+    rollback_app
+  fi
+  rm -rf "${PREV_APP}"
+  echo "==> Swapped and verified ${TARGET_APP} cleanly."
 else
   echo "==> Built ${APP_DIR} (--no-install)"
 fi

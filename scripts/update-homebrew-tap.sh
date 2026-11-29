@@ -18,7 +18,7 @@ Usage: update-homebrew-tap.sh <X.Y.Z> [--dry-run] [--no-merge] [--formula-only |
 
 Options:
   --dry-run       Print generated Formula/fiche.rb and Casks/fichebar.rb without fetching/pushing to tap
-  --no-merge      Push signed commit + open PR on sriinnu/homebrew-tap, do not squash-merge
+  --no-merge      Push commit + open PR on sriinnu/homebrew-tap, do not squash-merge
   --formula-only  Only update Formula/fiche.rb
   --cask-only     Only update Casks/fichebar.rb
   -h, --help      Show this help
@@ -71,9 +71,12 @@ if [[ ! "$TAP" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "$TAP" == *".."* ]]
   exit 2
 fi
 TAG="v${VERSION}"
+NPM_PKG_ENCODED="%40sriinnu%2ffiche"
+NPM_VERSION_URL="https://registry.npmjs.org/${NPM_PKG_ENCODED}/${VERSION}"
 NPM_TARBALL_URL="https://registry.npmjs.org/@sriinnu/fiche/-/fiche-${VERSION}.tgz"
 CASK_ZIP_NAME="FicheBar-${VERSION}.zip"
 CASK_ZIP_URL="https://github.com/${REPO}/releases/download/v#{version}/FicheBar-#{version}.zip"
+TARBALL_POLL_MAX_SEC="${TARBALL_POLL_MAX_SEC:-600}"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -83,10 +86,59 @@ CASK_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
   if [[ "$DO_FORMULA" -eq 1 ]]; then
-    echo "==> Downloading ${NPM_TARBALL_URL} to compute sha256..."
-    curl -fsSL "$NPM_TARBALL_URL" -o "$tmp/fiche-${VERSION}.tgz"
+    echo "==> Verifying @sriinnu/fiche@${VERSION} packument on npm..."
+    meta_code="$(curl -sS -o "$tmp/packument.json" -w '%{http_code}' "$NPM_VERSION_URL")"
+    if [[ "$meta_code" != "200" ]]; then
+      echo "npm version metadata not published yet (${NPM_VERSION_URL} returned HTTP ${meta_code}). Approve the staged npm release first: node scripts/release-approve.mjs ${VERSION}" >&2
+      exit 1
+    fi
+    EXPECTED_INTEGRITY="$(node -e "const d=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); process.stdout.write(d?.dist?.integrity || '');" "$tmp/packument.json")"
+    if [[ -z "$EXPECTED_INTEGRITY" ]]; then
+      echo "npm version metadata is missing dist.integrity for ${VERSION}" >&2
+      exit 1
+    fi
+
+    echo "==> Downloading ${NPM_TARBALL_URL} (polling up to ${TARBALL_POLL_MAX_SEC}s for CDN propagation)..."
+    deadline=$(( $(date +%s) + TARBALL_POLL_MAX_SEC ))
+    delay=5
+    while true; do
+      http_code="$(curl -sS -L -o "$tmp/fiche-${VERSION}.tgz" -w '%{http_code}' "$NPM_TARBALL_URL" || true)"
+      if [[ "$http_code" == "200" ]]; then
+        break
+      fi
+      # Fail fast on non-transient 4xx (except 404 from packument->tarball CDN lag)
+      if [[ "$http_code" != "404" && "$http_code" != 5* ]]; then
+        echo "npm tarball download failed with non-retryable HTTP ${http_code}: ${NPM_TARBALL_URL}" >&2
+        exit 1
+      fi
+      now="$(date +%s)"
+      if (( now >= deadline )); then
+        echo "Timed out after ${TARBALL_POLL_MAX_SEC}s waiting for ${NPM_TARBALL_URL} (last HTTP ${http_code})" >&2
+        exit 1
+      fi
+      echo "    HTTP ${http_code} (waiting ${delay}s for npm tarball propagation)..."
+      sleep "$delay"
+      if (( delay < 30 )); then
+        delay=$(( delay + 5 ))
+      fi
+    done
+
+    case "$EXPECTED_INTEGRITY" in
+      sha512-*)
+        EXPECTED_B64="${EXPECTED_INTEGRITY#sha512-}"
+        ACTUAL_B64="$(openssl dgst -sha512 -binary "$tmp/fiche-${VERSION}.tgz" | openssl base64 -A)"
+        if [[ "$ACTUAL_B64" != "$EXPECTED_B64" ]]; then
+          echo "npm tarball integrity mismatch! expected=${EXPECTED_INTEGRITY} actual=sha512-${ACTUAL_B64}" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        echo "Unsupported npm dist.integrity format: ${EXPECTED_INTEGRITY}" >&2
+        exit 1
+        ;;
+    esac
     FORMULA_SHA="$(shasum -a 256 "$tmp/fiche-${VERSION}.tgz" | awk '{print $1}')"
-    echo "    formula sha256: ${FORMULA_SHA}"
+    echo "    formula sha256: ${FORMULA_SHA} (sha512 integrity verified)"
   fi
   if [[ "$DO_CASK" -eq 1 ]]; then
     echo "==> Downloading ${CASK_ZIP_NAME} and ${CASK_ZIP_NAME}.sha256 from ${REPO} release ${TAG}..."
@@ -244,7 +296,7 @@ if git -C "$tmp/tap" diff --quiet && [[ -z "$(git -C "$tmp/tap" status --porcela
   echo "==> Open PR ${branch} already matches requested updates."
 else
   git -C "$tmp/tap" add -A
-  git -C "$tmp/tap" commit -q -S -m "fiche / fichebar ${VERSION}"
+  git -C "$tmp/tap" commit -q --no-gpg-sign -m "fiche / fichebar ${VERSION}"
   git -C "$tmp/tap" push -q -u origin "$branch"
   if [[ "$pr_state" != "OPEN" ]]; then
     gh pr create --repo "$TAP" --base main --head "$branch" \

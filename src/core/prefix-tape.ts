@@ -20,10 +20,21 @@ const DEFAULT_MAX_CASI_SNAPSHOTS = 24;
 
 export const INITIAL_PREFIX_HASH = '0000000000000000';
 
+const HASH_WORDS = new Uint32Array(2);
+
 /**
  * Deterministic fast 64-bit dual FNV-1a digest formatted as 16 lowercase hex chars.
  */
 export function tapeHash64Hex(text: string): string {
+  tapeHash64Words(text, HASH_WORDS, 0);
+  return HASH_WORDS[0]!.toString(16).padStart(8, '0') + HASH_WORDS[1]!.toString(16).padStart(8, '0');
+}
+
+/**
+ * The same 64-bit digest as {@link tapeHash64Hex}, written as two unsigned
+ * 32-bit words into `out[offset]` and `out[offset + 1]` (no string allocation).
+ */
+export function tapeHash64Words(text: string, out: Uint32Array, offset: number): void {
   let h1 = 0x811c9dc5 >>> 0;
   let h2 = 0x9e3779b1 >>> 0;
   for (let i = 0; i < text.length; i++) {
@@ -33,7 +44,8 @@ export function tapeHash64Hex(text: string): string {
     h2 ^= (c ^ (i & 0xff)) >>> 0;
     h2 = Math.imul(h2, 0x01000193);
   }
-  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+  out[offset] = h1 >>> 0;
+  out[offset + 1] = h2 >>> 0;
 }
 
 export interface Stage2MemoEntry {

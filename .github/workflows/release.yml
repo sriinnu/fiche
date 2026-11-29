@@ -100,14 +100,15 @@ jobs:
 
       # prepublishOnly runs typecheck + build + test as the gate.
       # Auth via npm Trusted Publisher (OIDC, stage-only) — no NPM_TOKEN exists.
-      # Staged release requires manual maintainer approval (`npm stage approve <id>` with 2FA).
+      # Explicit --tag prevents prereleases from becoming `latest`, and blocks non-monotonic staging.
       - if: steps.check.outputs.skip == 'false'
         run: |
           NAME=$(node -p "require('./package.json').name")
           VERSION=$(node -p "require('./package.json').version")
+          DIST_TAG=$(node scripts/release-dist-tag.mjs "$NAME" "$VERSION")
           npm install --global --ignore-scripts npm@12.0.2
-          npm stage publish --access public --provenance
-          echo "::notice::$NAME@$VERSION is staged on npm. Inspect & approve with 'npm stage list $NAME' then 'npm stage approve <id>'."
+          npm stage publish --access public --provenance --tag "$DIST_TAG"
+          echo "::notice::$NAME@$VERSION is staged on npm (tag: $DIST_TAG). Inspect & approve with: node scripts/release-approve.mjs $VERSION"
 
   release:
     needs: publish
@@ -150,7 +151,8 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          CFBundleShortVersionString="${VERSION}" CFBundleVersion="${GITHUB_RUN_NUMBER:-6}" ./apps/macos-bar/bundle.sh --unsigned --no-install
+          COMPUTED_BUILD="${GITHUB_RUN_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || cat apps/macos-bar/BUILD_NUMBER)}"
+          CFBundleShortVersionString="${VERSION}" CFBundleVersion="${COMPUTED_BUILD}" ./apps/macos-bar/bundle.sh --unsigned --no-install
           APP_PATH="apps/macos-bar/build.noindex/FicheBar.app"
           test -x "${APP_PATH}/Contents/MacOS/FicheBar"
           mkdir -p "${RUNNER_TEMP}/unsigned"

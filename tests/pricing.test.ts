@@ -22,11 +22,18 @@ describe('pricing resolver (historical values pinned)', () => {
     }
   });
 
-  it('savings ratios come from the model profile', () => {
-    for (const m of ['gpt-5.6-sol', 'gpt-6.1-sol', 'gpt-5.5', 'gemini-3.6-flash', 'grok-4.7', 'deepseek-chat', undefined]) {
+  it('savings ratios come from the model profile (and unpriced returns null)', () => {
+    for (const m of ['gpt-5.6-sol', 'gpt-6.1-sol', 'gpt-5.5', 'gemini-3.6-flash', 'grok-4.7']) {
       const p = resolveGptProfile(m);
       expect(resolvePriceRates(m)).toEqual({ read: p.cacheReadRate, write: p.cacheWriteRate ?? 1, output: p.outputRate });
     }
+    expect(resolvePriceRates('deepseek-v4-pro')).toEqual({
+      read: 0.044 / 1.32,
+      write: 1,
+      output: 3.96 / 1.32,
+    });
+    expect(resolvePriceRates('deepseek-chat')).toBeNull();
+    expect(resolvePriceRates(undefined)).toBeNull();
   });
 });
 
@@ -263,11 +270,10 @@ describe('INKLING_PRICES=kosha', () => {
     expect(priceRowFor('gpt-5.6-solar')).not.toBe(priceRowFor('gpt-5.6-sol'));
   });
 
-  it('an unknown model is unpriced: the gate refuses, savings fall back to the profile', () => {
+  it('an unknown model is unpriced: both gate and weighted savings return null', () => {
     expect(gateRatesFor('mystery-model-9')).toBeNull();
     expect(priceSourceFor('mystery-model-9')).toBe('unpriced');
-    const p = resolveGptProfile('mystery-model-9');
-    expect(resolvePriceRates('mystery-model-9')).toEqual({ read: p.cacheReadRate, write: p.cacheWriteRate ?? 1, output: p.outputRate });
+    expect(resolvePriceRates('mystery-model-9')).toBeNull();
     const text = 'x'.repeat(40_000);
     expect(isCompressionProfitable(text, 152, undefined, 4, 0, 0, true, undefined, undefined, null)).toBe(false);
     expect(isCompressionProfitableAmortized(text, 152, undefined, 4, 10, 0, 0, true, undefined, undefined, null)).toBe(false);

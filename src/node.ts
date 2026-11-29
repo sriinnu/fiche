@@ -8,13 +8,27 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { ensureLaunchdSocketShim, resolveInheritedListenFd } from './launchd-socket.js';
+import {
+  assessServiceStatus,
+  parsePlutilProgramArgumentsJson,
+  planDetectedProviders,
+  renderServiceIssueLines,
+  renderStablePathNotes,
+  resolveStableServicePath,
+  type PathProbe,
+  type PlistProgramArguments,
+  type StablePathDecision,
+} from './service-paths.js';
 import { createWarpRuntime, loadOrCreateWarpToken } from './warp/index.js';
 import { createNodeUpstreamFetch } from './node-fetch.js';
 import {
+  discoverInstalledCliAgents,
+  discoverInstalledDesktopAgents,
   renderShellInitScript,
   resolveMacAppBundle,
   type ResolvedMacApp,
 } from './warp/app-launch.js';
+import { FICHE_VERSION } from './core/version.js';
 import { runMcpCommand } from './mcp/cli.js';
 import { once } from 'node:events';
 import * as crypto from 'node:crypto';
@@ -22,7 +36,22 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { isIP, Server as NetServer, type Socket } from 'node:net';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  clearQuarantine,
+  DEFAULT_SOAK_MS,
+  detectInstallOrigin,
+  fetchLatestReleaseVersion,
+  loadSelfHealState,
+  planSelfHeal,
+  recordQuarantine,
+  reloadLaunchdService,
+  resolveSelfHealStatePath,
+  runScopedHomebrewUpgrade,
+  runShadowPreflight,
+  saveSelfHealState,
+  type SelfHealChannel,
+} from './self-heal.js';
 import { fileURLToPath } from 'node:url';
 import {
   createProxy,
@@ -32,6 +61,7 @@ import {
   type ProxyConfig,
 } from './core/proxy.js';
 import { readBrandEnv } from './core/env.js';
+import { normalizeHoldoutPct } from './core/holdout.js';
 import { getAllowedModelBases, setAllowedModelBases } from './core/applicability.js';
 import { guardProxyRequest, parseAllowedHosts } from './core/request-guard.js';
 import {
@@ -665,11 +695,13 @@ Usage:
                          ([stats | pages | page <id>] [--query <text>] [--session <key>] [--port P] [--json])
   fiche export [...]     render files/diff to PNG pages + cost report (see fiche export --help)
   fiche mcp [--http P]   MCP server for every agent (stdio, or Streamable HTTP)
-  fiche warp [--app <Name|Path>] [--port <N>] [--providers <csv|all|none>] [--all-providers] [--verbose] [--route PATTERN=TARGET]... -- CMD
+  fiche warp [--app <Name|Path>] [--relaunch] [--allow-unwrapped-fallback] [--port <N>] [--providers <csv|all|none>] [--all-providers] [--verbose] [--route PATTERN=TARGET]... -- CMD
                         run a CLI or macOS desktop app (Cursor, Antigravity,
                         Claude, ChatGPT/Codex...) behind the proxy without a
                         custom base URL, so client-side first-party gates keep
                         working. Only opted-in providers are intercepted.
+  fiche agents [--json] inspect supported coding-agent CLIs & desktop apps catalog
+                        and local installation status
   fiche shell-init [--wrap] [--port <N>]
                         print zsh/bash helper functions (fclaude, fcodex, fribhu,
                         fagy, fcursor, fiche-app) or transparent wrappers (--wrap).
@@ -781,23 +813,8 @@ Use with OpenAI-compatible GPT clients:
 `);
 }
 
-// Package version, inlined at bundle time by scripts/build.mjs via esbuild
-// `define`. Under a non-bundled dev runner (tsx) the identifier is not defined;
-// `typeof` returns "undefined" instead of throwing (ECMA-262 §13.5.3), so the
-// guard is safe. `npm_package_version` is only a dev fallback: npm sets it just
-// inside its own run-script env, so for `npx @sriinnu/fiche` or a global bin it is
-// undefined (or reflects the *consumer's* package), never this tool's version.
-declare const __FICHE_VERSION__: string | undefined;
-declare const __INKLING_VERSION__: string | undefined;
-
 function resolvedCliVersion(): string {
-  const injected =
-    typeof __FICHE_VERSION__ === 'string'
-      ? __FICHE_VERSION__
-      : typeof __INKLING_VERSION__ === 'string'
-        ? __INKLING_VERSION__
-        : undefined;
-  return injected ?? process.env.npm_package_version ?? '0.20.1';
+  return process.env.npm_package_version || FICHE_VERSION;
 }
 
 function printVersion(): void {
@@ -1540,10 +1557,47 @@ function collectServiceExtraEnv(): Record<string, string> {
   return extra;
 }
 
+const nodePathProbe: PathProbe = {
+  realpath(p: string): string | null {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return null;
+    }
+  },
+};
+
+/**
+ * Node binary + entry script to pin in the LaunchAgent. `process.execPath` and
+ * the realpath'd entry live in versioned Homebrew kegs, which `brew upgrade`
+ * cleanup deletes; map them to the stable `opt/` alias when it resolves to the
+ * very same file (see src/service-paths.ts).
+ */
+function resolveServiceProgramPaths(): { execPath: StablePathDecision; entryPath: StablePathDecision } {
+  const opts = { home: os.homedir() };
+  return {
+    execPath: resolveStableServicePath(process.execPath, nodePathProbe, opts),
+    entryPath: resolveStableServicePath(resolveServiceEntryPath(), nodePathProbe, opts),
+  };
+}
+
+function readServicePlistProgramArguments(plistPath: string): PlistProgramArguments {
+  const res = spawnSync('/usr/bin/plutil', ['-extract', 'ProgramArguments', 'json', '-o', '-', plistPath], {
+    encoding: 'utf8',
+  });
+  if (res.error) return { ok: false, error: `cannot run /usr/bin/plutil: ${res.error.message}` };
+  if (res.status !== 0) {
+    return { ok: false, error: (res.stderr || res.stdout || '').trim() || `plutil exited ${res.status}` };
+  }
+  return parsePlutilProgramArgumentsJson(res.stdout);
+}
+
 function renderLaunchdPlist(opts: {
   label?: string;
-  execPath?: string;
-  entryPath?: string;
+  /** Node binary to pin. Callers pass the stabilised path (resolveServiceProgramPaths). */
+  execPath: string;
+  /** Entry script to pin. Callers pass the stabilised path (resolveServiceProgramPaths). */
+  entryPath: string;
   shimPath?: string | null;
   ficheDir?: string;
   port?: number;
@@ -1551,8 +1605,8 @@ function renderLaunchdPlist(opts: {
   extraEnv?: Record<string, string>;
 }): string {
   const label = opts.label ?? resolveServiceLabel();
-  const execPath = opts.execPath ?? process.execPath;
-  const entryPath = opts.entryPath ?? resolveServiceEntryPath();
+  const execPath = opts.execPath;
+  const entryPath = opts.entryPath;
   const shimPath = opts.shimPath ?? null;
   const ficheDir = opts.ficheDir ?? path.join(os.homedir(), '.fiche');
   const port = opts.port ?? 47821;
@@ -1666,7 +1720,7 @@ function runLaunchctl(args: string[], dryRun: boolean): { status: number; stdout
   };
 }
 
-async function fetchHealth(port: number, timeoutMs = 350): Promise<Record<string, unknown> | null> {
+async function fetchHealth(port: number, timeoutMs = 2_500): Promise<Record<string, unknown> | null> {
   let res: Response | undefined;
   try {
     res = await fetch(`http://127.0.0.1:${port}/api/health`, {
@@ -1686,6 +1740,9 @@ async function fetchHealth(port: number, timeoutMs = 350): Promise<Record<string
     return null;
   }
 }
+
+/** Launchd cold-spawn + dashboard replay budget before reporting readiness. */
+const SERVICE_READY_TIMEOUT_MS = 25_000;
 
 async function pollHealth(
   port: number,
@@ -1717,12 +1774,16 @@ Usage:
   fiche service start [--json]       start the daemon via launchd
   fiche service stop [--json]        stop the daemon cleanly
   fiche service restart [--json]     restart the daemon
-  fiche service status [--json]      print daemon health and plist status
+  fiche service status [--json]      print daemon health, check every plist program path exists
+                                     and is not version-pinned, and flag daemon/CLI version skew
+  fiche service self-heal [flags]    shadow-verify and safely heal or upgrade the service when idle
+                                     [--check | --apply] [--remote] [--force] [--clear-quarantine]
+                                     [--channel stable|next] [--json]
 `);
     return 0;
   }
 
-  const validActions = new Set(['install', 'uninstall', 'start', 'stop', 'restart', 'status']);
+  const validActions = new Set(['install', 'uninstall', 'start', 'stop', 'restart', 'status', 'self-heal']);
   if (!validActions.has(action)) {
     console.error(`[fiche service] unknown action: ${action} (expected install|uninstall|start|stop|restart|status)`);
     return 2;
@@ -1744,20 +1805,33 @@ Usage:
 
   const buildServicePlist = () => {
     const shim = ensureLaunchdSocketShim(ficheDir, dryRun);
+    const programPaths = resolveServiceProgramPaths();
     const plistXml = renderLaunchdPlist({
       label: serviceLabel,
+      execPath: programPaths.execPath.path,
+      entryPath: programPaths.entryPath.path,
       ficheDir,
       port,
       host,
       shimPath: shim.supported ? shim.shimPath : null,
       extraEnv: collectServiceExtraEnv(),
     });
-    return { plistXml, shim };
+    return { plistXml, shim, programPaths: [programPaths.execPath, programPaths.entryPath] };
   };
 
   if (action === 'status') {
     const plistInstalled = fs.existsSync(plistPath);
     const health = dryRun ? null : await fetchHealth(port);
+    const daemonVersion = typeof health?.version === 'string' ? health.version : null;
+    const assessment = assessServiceStatus({
+      plistInstalled,
+      plist: plistInstalled ? readServicePlistProgramArguments(plistPath) : null,
+      probe: nodePathProbe,
+      home: os.homedir(),
+      cliVersion: resolvedCliVersion(),
+      daemonVersion,
+      currentEntryPath: resolveServiceProgramPaths().entryPath.path,
+    });
     const payload = {
       running: Boolean(health),
       pid: typeof health?.pid === 'number' ? health.pid : null,
@@ -1768,37 +1842,53 @@ Usage:
       compression_enabled: typeof health?.compression_enabled === 'boolean' ? health.compression_enabled : null,
       active_requests: typeof health?.active_requests === 'number' ? health.active_requests : null,
       price_mode: typeof health?.price_mode === 'string' ? health.price_mode : (readBrandEnv('PRICES') || 'default'),
-      ...(typeof health?.version === 'string' ? { version: health.version } : {}),
+      ...(daemonVersion !== null ? { version: daemonVersion } : {}),
+      ...assessment,
     };
-    const msg = health
-      ? `[fiche service] running (pid=${payload.pid}, port=${port}, active=${payload.active_requests ?? 0}, compression=${payload.compression_enabled ? 'on' : 'off'}, prices=${payload.price_mode})`
-      : `[fiche service] stopped (plist=${plistInstalled ? 'installed' : 'not installed'}, port=${port})`;
-    return emitResult(payload, msg);
+    const headline = health
+      ? `[fiche service] running (pid=${payload.pid}, port=${port}, active=${payload.active_requests ?? 0}, compression=${payload.compression_enabled ? 'on' : 'off'}, prices=${payload.price_mode}, daemon=${daemonVersion ?? 'unknown'}, cli=${assessment.cli_version})`
+      : `[fiche service] stopped (plist=${plistInstalled ? 'installed' : 'not installed'}, port=${port}, cli=${assessment.cli_version})`;
+    return emitResult(payload, [headline, ...renderServiceIssueLines(assessment.issues)].join('\n'));
   }
 
   const bootstrapWithRetry = async (dry: boolean): Promise<{ status: number; stdout: string; stderr: string }> => {
     let res = runLaunchctl(['bootstrap', domainTarget, plistPath], dry);
-    if (dry || res.status === 0) return res;
-    // launchd `bootout` reaps asynchronously; retry briefly when EIO/reap race hits.
-    for (let attempt = 0; attempt < 12 && res.status !== 0; attempt += 1) {
-      await new Promise((r) => setTimeout(r, 150));
+    if (dry || process.env.FICHE_SERVICE_NO_LAUNCHCTL === '1' || res.status === 0) return res;
+    // launchd `bootout` reaps asynchronously; retry on EIO/reap races.
+    for (let attempt = 0; attempt < 25 && res.status !== 0; attempt += 1) {
+      await new Promise((r) => setTimeout(r, 250));
       res = runLaunchctl(['bootstrap', domainTarget, plistPath], false);
     }
     return res;
   };
 
+  const reloadService = async (
+    plistChanged: boolean,
+    dry: boolean,
+  ): Promise<{ status: number; stdout: string; stderr: string }> => {
+    if (dry || process.env.FICHE_SERVICE_NO_LAUNCHCTL === '1') {
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return reloadLaunchdService({
+      domainTarget,
+      serviceTarget,
+      plistPath,
+      plistChanged,
+      runLaunchctl: (args) => runLaunchctl(args, false),
+    });
+  };
+
   if (action === 'install') {
-    const prevHealth = dryRun ? null : await fetchHealth(port, 350);
+    const prevHealth = dryRun ? null : await fetchHealth(port);
     const prevPid = typeof prevHealth?.pid === 'number' ? prevHealth.pid : undefined;
-    const { plistXml, shim } = buildServicePlist();
+    const { plistXml, shim, programPaths } = buildServicePlist();
     const socketActivated = Boolean(shim.supported && shim.shimPath);
     if (!dryRun) {
       fs.mkdirSync(ficheDir, { recursive: true, mode: 0o700 });
       fs.mkdirSync(path.dirname(plistPath), { recursive: true });
       atomicWriteFileSync(plistPath, plistXml, { mode: 0o600, dirMode: 0o755, fsync: true });
     }
-    runLaunchctl(['bootout', serviceTarget], dryRun);
-    const boot = await bootstrapWithRetry(dryRun);
+    const boot = await reloadService(true, dryRun);
     if (boot.status !== 0 && !dryRun) {
       return emitResult(
         { ok: false, action: 'install', error: boot.stderr.trim() || `launchctl bootstrap exited ${boot.status}`, plist_path: plistPath, label: serviceLabel },
@@ -1806,7 +1896,7 @@ Usage:
         1,
       );
     }
-    const health = dryRun ? null : await pollHealth(port, 10_000, prevPid);
+    const health = dryRun ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid);
     return emitResult(
       {
         ok: true,
@@ -1816,12 +1906,248 @@ Usage:
         socket_activated: socketActivated,
         plist_installed: dryRun ? fs.existsSync(plistPath) : true,
         plist_path: plistPath,
+        program_paths: programPaths,
         ...(dryRun ? { plist_xml: plistXml } : {}),
         running: Boolean(health),
         pid: health?.pid ?? null,
         port,
       },
-      `[fiche service] ${dryRun ? 'would install' : 'installed'} ${plistPath}${health ? ` (running pid=${health.pid})` : ''}`,
+      [
+        `[fiche service] ${dryRun ? 'would install' : 'installed'} ${plistPath}${health ? ` (running pid=${health.pid})` : ''}`,
+        ...renderStablePathNotes(programPaths),
+      ].join('\n'),
+    );
+  }
+
+  if (action === 'self-heal') {
+    const checkOnly = argv.includes('--check');
+    const forceFlag = argv.includes('--force');
+    const remoteFlag = argv.includes('--remote');
+    const clearQuarantineFlag = argv.includes('--clear-quarantine');
+    const channelIdx = argv.indexOf('--channel');
+    const rawChannel =
+      channelIdx >= 0 && channelIdx + 1 < argv.length
+        ? argv[channelIdx + 1]
+        : process.env.FICHE_SELF_HEAL_CHANNEL;
+    const channel: SelfHealChannel = rawChannel?.trim().toLowerCase() === 'next' ? 'next' : 'stable';
+    const rawAuto = (process.env.FICHE_AUTO_HEAL ?? '1').trim().toLowerCase();
+    const autoHealEnabled = !/^(0|false|off|no)$/.test(rawAuto);
+
+    const statePath = resolveSelfHealStatePath(os.homedir());
+    let state = loadSelfHealState(statePath, channel);
+    if (clearQuarantineFlag && state.quarantined.length > 0 && !checkOnly && !dryRun) {
+      state = clearQuarantine(state);
+      saveSelfHealState(statePath, state);
+    }
+
+    const plistInstalled = fs.existsSync(plistPath);
+    const health = dryRun ? null : await fetchHealth(port);
+    const daemonVersion = typeof health?.version === 'string' ? health.version : null;
+    const daemonRunning = Boolean(health);
+    const activeRequests = typeof health?.active_requests === 'number' ? health.active_requests : null;
+    const prevPid = typeof health?.pid === 'number' ? health.pid : undefined;
+    const cliVersion = resolvedCliVersion();
+    const initialPaths = resolveServiceProgramPaths();
+    const installOrigin = detectInstallOrigin(initialPaths.entryPath.path, nodePathProbe);
+    const assessment = assessServiceStatus({
+      plistInstalled,
+      plist: plistInstalled ? readServicePlistProgramArguments(plistPath) : null,
+      probe: nodePathProbe,
+      home: os.homedir(),
+      cliVersion,
+      daemonVersion,
+      currentEntryPath: initialPaths.entryPath.path,
+    });
+
+    const remoteLatestVersion =
+      remoteFlag && installOrigin === 'homebrew'
+        ? await fetchLatestReleaseVersion({ channel })
+        : null;
+    if (remoteFlag && !dryRun) {
+      state = {
+        ...state,
+        lastCheckedAt: new Date().toISOString(),
+        latestAvailable: remoteLatestVersion ?? state.latestAvailable,
+      };
+      saveSelfHealState(statePath, state);
+    }
+
+    const plan = planSelfHeal({
+      autoHealEnabled,
+      forceApply: forceFlag,
+      allowRemoteUpgrade: remoteFlag,
+      channel,
+      installOrigin,
+      cliVersion,
+      daemonVersion,
+      daemonRunning,
+      activeRequests,
+      plistInstalled,
+      serviceIssues: assessment.issues,
+      remoteLatestVersion,
+      state,
+    });
+
+    const emitSelfHeal = (
+      ok: boolean,
+      outcomeAction: string,
+      reason: string,
+      extra: Record<string, unknown> = {},
+      code = ok ? 0 : 1,
+    ) =>
+      emitResult(
+        {
+          ok,
+          action: outcomeAction,
+          reason,
+          check_only: checkOnly,
+          install_origin: installOrigin,
+          cli_version: cliVersion,
+          daemon_version: daemonVersion,
+          target_version: plan.targetVersion,
+          latest_available: remoteLatestVersion ?? state.latestAvailable,
+          quarantined_versions: state.quarantined.map((q) => q.version),
+          issues: assessment.issues,
+          pending_soak: state.pendingSoak
+            ? {
+                version: state.pendingSoak.version,
+                cutover_at_ms: state.pendingSoak.cutoverAtMs,
+                soak_ms: state.pendingSoak.soakMs,
+              }
+            : null,
+          ...extra,
+        },
+        `[fiche service self-heal] ${outcomeAction}: ${reason}`,
+        code,
+      );
+
+    if (checkOnly || dryRun) {
+      return emitSelfHeal(true, plan.action, plan.reason);
+    }
+
+    if (plan.action === 'soak_passed') {
+      state = { ...state, pendingSoak: null };
+      saveSelfHealState(statePath, state);
+      return emitSelfHeal(true, 'soak_passed', plan.reason);
+    }
+
+    if (plan.action === 'rollback_required') {
+      const soakedVer = state.pendingSoak!.version;
+      const prevPlistXml = state.pendingSoak!.previousPlistXml;
+      state = recordQuarantine(state, soakedVer, plan.reason);
+      state = { ...state, pendingSoak: null };
+      if (prevPlistXml) {
+        fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+        atomicWriteFileSync(plistPath, prevPlistXml, { mode: 0o600, dirMode: 0o755, fsync: true });
+        await reloadService(true, false);
+        await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid);
+      }
+      saveSelfHealState(statePath, state);
+      return emitSelfHeal(false, 'rolled_back', `rolled back and quarantined v${soakedVer}: ${plan.reason}`, {}, 1);
+    }
+
+    if (plan.action !== 'local_heal' && plan.action !== 'remote_upgrade') {
+      return emitSelfHeal(true, plan.action, plan.reason);
+    }
+
+    let healExecPath = initialPaths.execPath.path;
+    let healEntryPath = initialPaths.entryPath.path;
+    let targetVersion = plan.targetVersion ?? cliVersion;
+    if (plan.action === 'remote_upgrade') {
+      const upg = runScopedHomebrewUpgrade({ includeCask: true });
+      if (!upg.ok) {
+        return emitSelfHeal(
+          false,
+          'upgrade_failed',
+          `scoped brew upgrade failed (live daemon untouched): ${upg.reason ?? 'unknown error'}`,
+          {},
+          1,
+        );
+      }
+      const refreshedPaths = resolveServiceProgramPaths();
+      healExecPath = refreshedPaths.execPath.path;
+      healEntryPath = refreshedPaths.entryPath.path;
+      try {
+        const printed = execFileSync(healExecPath, [healEntryPath, '--version'], { encoding: 'utf8' }).trim();
+        if (printed) targetVersion = printed;
+      } catch {
+        // Keep planned targetVersion if --version check falls back
+      }
+    }
+
+    const shadow = await runShadowPreflight({
+      execPath: healExecPath,
+      entryPath: healEntryPath,
+      expectedVersion: targetVersion,
+    });
+    if (!shadow.ok) {
+      state = recordQuarantine(state, targetVersion, shadow.reason ?? 'shadow pre-flight failed');
+      saveSelfHealState(statePath, state);
+      return emitSelfHeal(
+        false,
+        'quarantined',
+        `shadow verification failed for v${targetVersion} (live daemon untouched): ${shadow.reason ?? 'failed'}`,
+        { shadow },
+        1,
+      );
+    }
+
+    const backupPlistXml = plistInstalled ? fs.readFileSync(plistPath, 'utf8') : null;
+    const { plistXml } = buildServicePlist();
+    const plistChanged = backupPlistXml === null || backupPlistXml !== plistXml;
+    fs.mkdirSync(ficheDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+    atomicWriteFileSync(plistPath, plistXml, { mode: 0o600, dirMode: 0o755, fsync: true });
+    const boot = await reloadService(plistChanged, false);
+    const nextHealth = boot.status === 0 ? await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid) : null;
+    const nextDaemonVer = typeof nextHealth?.version === 'string' ? nextHealth.version : null;
+
+    if (boot.status !== 0 || !nextHealth || nextDaemonVer !== targetVersion) {
+      const failReason =
+        boot.status !== 0
+          ? boot.stderr.trim() || `launchctl bootstrap exited ${boot.status}`
+          : !nextHealth
+            ? `daemon did not answer /api/health within ${Math.round(SERVICE_READY_TIMEOUT_MS / 1000)}s after cutover`
+            : `daemon reported version ${nextDaemonVer ?? 'unknown'} instead of ${targetVersion}`;
+      if (backupPlistXml !== null) {
+        atomicWriteFileSync(plistPath, backupPlistXml, { mode: 0o600, dirMode: 0o755, fsync: true });
+        await reloadService(true, false);
+        await pollHealth(port, SERVICE_READY_TIMEOUT_MS);
+      }
+      state = recordQuarantine(state, targetVersion, failReason);
+      saveSelfHealState(statePath, state);
+      return emitSelfHeal(
+        false,
+        'rolled_back',
+        `cutover to v${targetVersion} failed (${failReason}); restored previous plist and quarantined`,
+        { shadow },
+        1,
+      );
+    }
+
+    state = clearQuarantine(state, targetVersion);
+    state = {
+      ...state,
+      lastHealedAt: new Date().toISOString(),
+      lastHealedVersion: targetVersion,
+      pendingSoak: {
+        version: targetVersion,
+        previousVersion: daemonVersion,
+        previousPlistXml: backupPlistXml,
+        cutoverAtMs: Date.now(),
+        soakMs: DEFAULT_SOAK_MS,
+      },
+    };
+    saveSelfHealState(statePath, state);
+    return emitSelfHeal(
+      true,
+      'healed',
+      `shadow-verified and cut over live daemon to v${targetVersion} (pid=${nextHealth.pid ?? 'unknown'})`,
+      {
+        shadow,
+        pid: nextHealth.pid ?? null,
+        daemon_version: nextDaemonVer,
+      },
     );
   }
 
@@ -1890,15 +2216,15 @@ Usage:
         1,
       );
     }
-    const health = dryRun ? null : await pollHealth(port, 10_000);
+    const health = dryRun ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS);
     return emitResult(
       { ok: true, action: 'start', dry_run: dryRun, label: serviceLabel, running: Boolean(health), pid: health?.pid ?? null, port, plist_path: plistPath },
       `[fiche service] ${dryRun ? 'would start' : `started${health ? ` (pid=${health.pid})` : ''}`}`,
     );
   }
 
-  // restart: kickstart atomically when already loaded; fall back to bootout + retry bootstrap
-  const prevHealth = dryRun ? null : await fetchHealth(port, 350);
+  // restart: kickstart atomically when already loaded; fall back to bootout + unload wait + bootstrap
+  const prevHealth = dryRun ? null : await fetchHealth(port);
   const prevPid = typeof prevHealth?.pid === 'number' ? prevHealth.pid : undefined;
   if (!dryRun && !fs.existsSync(plistPath)) {
     const { plistXml } = buildServicePlist();
@@ -1917,8 +2243,7 @@ Usage:
     } catch {
       // Not running
     }
-    runLaunchctl(['bootout', serviceTarget], dryRun);
-    boot = await bootstrapWithRetry(dryRun);
+    boot = await reloadService(true, dryRun);
   }
   if (boot.status !== 0 && !dryRun) {
     return emitResult(
@@ -1927,7 +2252,7 @@ Usage:
       1,
     );
   }
-  const health = dryRun ? null : await pollHealth(port, 10_000, prevPid);
+  const health = dryRun ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid);
   return emitResult(
     { ok: true, action: 'restart', dry_run: dryRun, label: serviceLabel, running: Boolean(health), pid: health?.pid ?? null, port, plist_path: plistPath },
     `[fiche service] ${dryRun ? 'would restart' : `restarted${health ? ` (pid=${health.pid})` : ''}`}`,
@@ -2001,7 +2326,8 @@ async function runProvidersCommand(argv: readonly string[], port: number): Promi
   applyConfigFileDefaults();
   const jsonFlag = argv.includes('--json');
   const applyFlag = argv.includes('--apply');
-  const pos = argv.filter((a) => a !== '--json' && a !== '--apply');
+  const exactFlag = argv.includes('--exact');
+  const pos = argv.filter((a) => a !== '--json' && a !== '--apply' && a !== '--exact');
   const sub = (pos[0] ?? 'list').toLowerCase();
   const rest = pos.slice(1);
   const availableIds = PROVIDER_CATALOG.map((p) => p.id).join(', ');
@@ -2045,17 +2371,37 @@ async function runProvidersCommand(argv: readonly string[], port: number): Promi
   if (sub === 'detect') {
     const detectedMap = detectLocalProviderSignals();
     const detectedIds = [...detectedMap.keys()];
-    const thirdPartyEnabled = getEnabledProviders().filter((id) =>
+    const currentEnabled = getEnabledProviders();
+    const thirdPartyEnabled = currentEnabled.filter((id) =>
       PROVIDER_CATALOG.some((p) => p.id === id && p.tier === 'third-party'),
     );
-    const recommended = [...new Set([...detectedIds, ...thirdPartyEnabled])];
+    const {
+      nextEnabled,
+      additiveSet,
+      exactSet,
+      added,
+      kept,
+      removed,
+    } = planDetectedProviders({
+      currentEnabled,
+      detectedIds,
+      thirdPartyEnabled,
+      exact: exactFlag,
+    });
     if (applyFlag) {
-      return commitProviders(recommended, 'detected');
+      if (!jsonFlag) {
+        console.log(
+          `[fiche] providers detect --apply${exactFlag ? ' --exact' : ''}: added=${added.join(',') || 'none'} kept=${kept.join(',') || 'none'}${removed.length > 0 ? ` removed=${removed.join(',')}` : ''}`,
+        );
+      }
+      return commitProviders(nextEnabled, exactFlag ? 'detected_exact' : 'detected');
     }
     if (jsonFlag) {
       console.log(JSON.stringify({
         detected: detectedIds.map((id) => ({ id, signals: detectedMap.get(id) ?? [] })),
-        recommended,
+        recommended: additiveSet,
+        exact: exactSet,
+        diff: { added, kept, removed },
       }, null, 2));
       return 0;
     }
@@ -2066,7 +2412,10 @@ async function runProvidersCommand(argv: readonly string[], port: number): Promi
       for (const id of detectedIds) {
         console.log(`  • ${id.padEnd(11)} ${(detectedMap.get(id) ?? []).join(', ')}`);
       }
-      console.log(`\nRun \`fiche providers detect --apply\` or \`fiche providers set ${recommended.join(',')}\` to apply.`);
+      console.log(
+        `\nDiff vs enabled (${exactFlag ? 'exact' : 'additive'}): +[${added.join(', ') || 'none'}]${removed.length > 0 ? ` -[${removed.join(', ')}]` : ''}`,
+      );
+      console.log(`\nRun \`fiche providers detect --apply\` (additive; pass --exact to replace) or \`fiche providers set ${nextEnabled.join(',')}\` to apply.`);
     }
     return 0;
   }
@@ -2595,10 +2944,67 @@ async function main(): Promise<void> {
     }
     process.exit(0);
   }
+  if (argv[0] === 'agents') {
+    const rest = argv.slice(1);
+    const jsonFlag = rest.includes('--json');
+    if (rest.includes('-h') || rest.includes('--help')) {
+      console.log('Usage: fiche agents [--json]');
+      return;
+    }
+    const desktopAgents = discoverInstalledDesktopAgents();
+    const cliAgents = discoverInstalledCliAgents();
+    if (jsonFlag) {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            ok: true,
+            catalog_version: 1,
+            desktop_agents: desktopAgents.map((a) => ({
+              id: a.id,
+              name: a.name,
+              display_name: a.displayName,
+              bundle_aliases: a.bundleAliases,
+              bundle_ids: a.bundleIds,
+              framework: a.framework,
+              proxy_flag_supported: a.proxyFlagSupported,
+              installed: a.installed,
+              bundle_path: a.bundlePath,
+              bundle_id: a.bundleId,
+              ...(a.notes ? { notes: a.notes } : {}),
+            })),
+            cli_agents: cliAgents.map((c) => ({
+              id: c.id,
+              command: c.command,
+              display_name: c.displayName,
+              shell_alias: c.shellAlias,
+              provider_hint: c.providerHint,
+              supports_warp: c.supportsWarp,
+              installed: c.installed,
+              binary_path: c.binaryPath,
+            })),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      console.log('Desktop apps:');
+      for (const a of desktopAgents) {
+        console.log(
+          `  ${a.installed ? '✓' : '·'} ${a.displayName} [${a.framework}${a.proxyFlagSupported ? ', --proxy-server' : ', CA/env'}]${a.bundlePath ? ` -> ${a.bundlePath}` : ''}`,
+        );
+      }
+      console.log('CLI agents:');
+      for (const c of cliAgents) {
+        console.log(`  ${c.installed ? '✓' : '·'} ${c.command} (${c.shellAlias})${c.binaryPath ? ` -> ${c.binaryPath}` : ''}`);
+      }
+    }
+    return;
+  }
   if (argv[0] !== undefined && !argv[0].startsWith('-') && argv[0] !== 'warp') {
     console.error(`[fiche] unknown command: ${argv[0]}`);
     console.error(
-      '[fiche] supported commands: mcp, providers, models, service, status, shell-init, export, stats, turn-report, calibrate, mmu, warp (run `fiche --help` for usage)',
+      '[fiche] supported commands: mcp, providers, models, agents, service, status, shell-init, export, stats, turn-report, calibrate, mmu, warp (run `fiche --help` for usage)',
     );
     process.exit(2);
   }
@@ -2611,6 +3017,8 @@ async function main(): Promise<void> {
   let warpProvidersSpec: string | undefined;
   let warpAllProviders = false;
   let warpVerbose = false;
+  let warpRelaunch = false;
+  let warpAllowUnwrappedFallback = false;
   const warpRoutes: string[] = [];
   let cliArgv = argv;
   if (argv[0] === 'warp') {
@@ -2676,6 +3084,14 @@ async function main(): Promise<void> {
         warpVerbose = true;
         continue;
       }
+      if (a === '--relaunch') {
+        warpRelaunch = true;
+        continue;
+      }
+      if (a === '--allow-unwrapped-fallback') {
+        warpAllowUnwrappedFallback = true;
+        continue;
+      }
       if (a === '--port') {
         const spec = warpArgv[i + 1];
         warpPortOverride = parseStrictPortArg(spec, 'warp');
@@ -2728,6 +3144,8 @@ async function main(): Promise<void> {
       providers: warpProviders,
       verbose: warpVerbose,
       app: resolvedWarpApp,
+      relaunch: warpRelaunch,
+      allowUnwrappedFallback: warpAllowUnwrappedFallback,
     }).launch(warpCommand);
     return;
   }
@@ -3282,6 +3700,8 @@ async function main(): Promise<void> {
     upstreamRegistry = buildUpstreamRegistry(parseUpstreamHosts(readBrandEnv('UPSTREAM_HOSTS')));
     const followHosts = !/^(?:0|false|off|no)$/i.test((readBrandEnv('FOLLOW_HOSTS') ?? '').trim());
     const DEFAULT_NODE_MAX_REQUEST_BYTES = 64 << 20;
+    const holdoutPct = normalizeHoldoutPct(readBrandEnv('HOLDOUT_PCT'));
+    const holdoutSeed = readBrandEnv('HOLDOUT_SEED')?.trim() || undefined;
     config = {
     fetch: upstreamFetch.fetch,
     authToken: anthropicAuthToken,
@@ -3304,6 +3724,7 @@ async function main(): Promise<void> {
     followHosts,
     upstreamRegistry,
     enabledProviders: () => getEnabledProviders(),
+    ...(holdoutPct > 0 ? { holdoutPct, ...(holdoutSeed ? { holdoutSeed } : {}) } : {}),
     // Per-request transform options:
     //   1. Runtime kill switch — when the dashboard "passthrough" toggle
     //      is off, force compress=false so /v1/messages forwards
@@ -3332,8 +3753,19 @@ async function main(): Promise<void> {
         Number.isFinite(parsedHorizon) && parsedHorizon >= 1 && parsedHorizon <= 100
           ? { historyAmortizationHorizon: parsedHorizon }
           : {};
+      const rawBudgetMs = (readBrandEnv('TRANSFORM_BUDGET_MS') ?? '').trim();
+      const parsedBudgetMs = rawBudgetMs ? Number.parseInt(rawBudgetMs, 10) : NaN;
+      const budgetOpt =
+        Number.isFinite(parsedBudgetMs) && parsedBudgetMs > 0
+          ? { transformBudgetMs: parsedBudgetMs }
+          : {};
+      const immutablePrefixHygiene = /^(1|true|yes|on)$/i.test(
+        (readBrandEnv('HYGIENE_IMMUTABLE') ?? '').trim(),
+      );
       return {
         ...horizonOpt,
+        ...budgetOpt,
+        ...(immutablePrefixHygiene ? { immutablePrefixHygiene: true } : {}),
         ...(hasDisabledStage ? { stageToggles: toggles } : {}),
         ...(trustAdjacentToolRounds !== undefined ? { separateAdjacentToolPairs: trustAdjacentToolRounds } : {}),
       };

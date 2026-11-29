@@ -1,4 +1,5 @@
 import AppKit
+import FicheBarCore
 import SwiftUI
 
 // MARK: - Concept A Full-Color Vector Logo (SwiftUI)

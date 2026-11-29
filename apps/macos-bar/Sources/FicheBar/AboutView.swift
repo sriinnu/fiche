@@ -1,4 +1,5 @@
 import AppKit
+import FicheBarCore
 import SwiftUI
 
 // MARK: - About FicheBar Panel
@@ -8,14 +9,11 @@ struct AboutPanelView: View {
     let daemonVersion: String?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.20.1"
+        FicheAppVersion.shortVersion()
     }
 
     private var appBuild: String? {
-        let raw = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, !raw.isEmpty else { return nil }
-        return raw
+        FicheAppVersion.buildNumber()
     }
 
     var body: some View {

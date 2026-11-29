@@ -79,11 +79,15 @@ import {
   priceMode,
   resolvePriceRates,
   type PriceRates,
+  type PriceSource,
 } from './pricing.js';
+import type { FicheScope, HygieneOutcome, OpticalOutcome } from './outcome.js';
+import type { PrefixAttribution, PrefixSection, PrefixUnknownReason } from './prefix-attribution.js';
 import {
   applyAnthropicTextHygiene,
   coveringBreakpointInfo,
   estimateMessageTokens,
+  foldHygieneProvenance,
   isTextHygieneActive,
   markerTtlSeconds,
   resolveTextHygieneMode,
@@ -252,6 +256,10 @@ export interface TransformOptions {
   clientSessionSource?: ClientSessionSource;
   /** Validated Claude Code session UUID (`x-claude-code-session-id` header) for session isolation. */
   claudeCodeSessionId?: string;
+  /** E7: explicit ms budget for hygiene/transform stages (0 = unbounded). */
+  transformBudgetMs?: number;
+  /** Bold A: freeze already-sent/breakpoint-covered prefix blocks (canonicalize once, never mutate). */
+  immutablePrefixHygiene?: boolean;
 }
 
 const DEFAULTS: Required<TransformOptions> = {
@@ -290,6 +298,8 @@ const DEFAULTS: Required<TransformOptions> = {
   clientSessionId: '',
   clientSessionSource: 'fiche-header',
   claudeCodeSessionId: '',
+  transformBudgetMs: 0,
+  immutablePrefixHygiene: false,
 };
 
 /**
@@ -718,9 +728,48 @@ export interface EnvFields {
   today?: string;
 }
 
+export type BaselineSource =
+  | 'count_tokens'
+  | 'local_o200k_estimate'
+  | 'local_char_estimate'
+  | 'mixed'
+  | 'none';
+
 export interface TransformInfo {
   compressed: boolean;
   reason?: string;
+  /** Explicit per-stage outcomes & model pricing/baseline provenance (E2/E5/E8). */
+  scope?: FicheScope;
+  opticalOutcome?: OpticalOutcome;
+  hygieneOutcome?: HygieneOutcome;
+  /** Bold B: randomized session holdout assignment when FICHE_HOLDOUT_PCT > 0. */
+  cohort?: 'treatment' | 'holdout';
+  /** E7: per-stage timing breakdown (ms). */
+  stageMs?: Record<string, number>;
+  /** E7: true when `transformBudgetMs` cut short remaining transform work cleanly. */
+  transformBudgetExceeded?: boolean;
+  /** E10: Google inference payload composition & turn-over-turn prefix digest stability. */
+  googleComposition?: {
+    systemChars: number;
+    toolsChars: number;
+    historyChars: number;
+    tailChars: number;
+    inlineImageChars: number;
+    totalChars: number;
+    contentTurns: number;
+    prefixDigest: string;
+    systemDigest: string;
+    toolsDigest: string;
+    prefixStable: boolean | null;
+    firstMutatedSection: 'system' | 'tools' | 'history' | 'none' | null;
+  };
+  prefixAttribution?: PrefixAttribution;
+  prefixUnknownReason?: PrefixUnknownReason;
+  prefixFirstChangeSection?: PrefixSection;
+  prefixFirstChangeIndex?: number;
+  priced?: boolean;
+  priceSource?: PriceSource;
+  baselineSource?: BaselineSource;
   /** Exact UTF-8 byte length of the final serialized provider request. */
   serializedRequestBytes?: number;
   /** Result of the profile-level serialized request guard. */
@@ -739,6 +788,9 @@ export interface TransformInfo {
   /** Chars/tokens removed losslessly or structurally by prefix-safe text hygiene. */
   textHygieneSavedChars?: number;
   textHygieneSavedTokens?: number;
+  textHygieneCharEstimatedTokens?: number;
+  hydrationTokens?: number;
+  hydrationCharEstimatedTokens?: number;
   textHygieneBlocks?: number;
   textHygieneStages?: string[];
   /** Non-null when compression avoided a kosha long-context pricing cliff (e.g. >272K, >200K, >100K). */
@@ -2642,7 +2694,8 @@ export function resolveOpticalHistoryPolicy(opts: {
     computed = 'full';
   } else {
     const rates = resolvePriceRates(opts.model, { promptTokens: opts.estPromptTokens });
-    computed = rates.read <= 0.10 ? 'hybrid' : 'full';
+    // Unpriced: no read ratio to justify hybrid text-MMU rewrites; stay 'full'.
+    computed = rates !== null && rates.read <= 0.10 ? 'hybrid' : 'full';
   }
   if (opts.sessionKey) {
     setPinnedOpticalHistoryPolicy(opts.sessionKey, computed, { model: opts.model });
@@ -2685,6 +2738,8 @@ async function runHistoryCollapseAndFinalize(
       aggressiveToon: resolveTextHygieneMode(o.textHygiene) === 'on',
       model: o.model,
       expectedOutputTokens: o.expectedOutputTokens,
+      transformBudgetMs: o.transformBudgetMs,
+      immutablePrefixHygiene: o.immutablePrefixHygiene,
       rawBodyBytes: reqBodyBytes,
       nativeImageBytes: Math.ceil((info.nativeImageBytes ?? 0) * 4 / 3),
       ttlSec: reqTtlSec,
@@ -2697,6 +2752,7 @@ async function runHistoryCollapseAndFinalize(
       staticHygieneChanged = true;
       info.textHygieneSavedChars = (info.textHygieneSavedChars ?? 0) + fb.savedChars;
       info.textHygieneSavedTokens = (info.textHygieneSavedTokens ?? 0) + fb.savedTokens;
+      foldHygieneProvenance(info, fb, 'add');
       info.textHygieneBlocks = (info.textHygieneBlocks ?? 0) + fb.blocks;
       info.textHygieneStages = [...new Set([...(info.textHygieneStages ?? []), ...fb.stages])];
       if (!info.cliffAvoided && fb.cliffAvoided) info.cliffAvoided = fb.cliffAvoided;
@@ -3067,6 +3123,11 @@ export async function transformRequest(
     return { body, info };
   }
 
+  const nowStageMs = (): number =>
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const tParse = nowStageMs();
   let req: MessagesRequest;
   try {
     req = JSON.parse(new TextDecoder().decode(body));
@@ -3074,6 +3135,7 @@ export async function transformRequest(
     info.reason = `parse_error: ${(e as Error).message}`;
     return { body, info };
   }
+  info.stageMs = { parse: Math.round(Math.max(0, nowStageMs() - tParse) * 10) / 10 };
 
   // Every stage below — image pricing, pin folding, history collapse — reads
   // `m.content` or `m.role` off each element, so a non-object element throws a
@@ -3132,15 +3194,18 @@ export async function transformRequest(
   const effectiveImageCompress = o.imageCompress && o.stageToggles?.optical !== false;
   const textHygieneActive = isTextHygieneActive(o.textHygiene);
   const earlyFirstUser = firstUserText(req);
+  const resolvedModel =
+    (o.model && o.model.trim()) ||
+    (typeof req.model === 'string' && req.model.trim() ? req.model.trim() : undefined);
   const resolvedSessionKey = await applyClientSessionIdentity(info, earlyFirstUser, o);
   const sessionState = resolvedSessionKey
-    ? noteHistoryRequest(resolvedSessionKey, { model: o.model })
+    ? noteHistoryRequest(resolvedSessionKey, { model: resolvedModel })
     : { cold: false, minFreezeStep: 0 };
   const opticalHistoryPolicy: 'hybrid' | 'full' = effectiveImageCompress
     ? resolveOpticalHistoryPolicy({
         opticalMode: o.opticalMode,
         collapseHistory: opts.collapseHistory === true ? true : undefined,
-        model: o.model,
+        model: resolvedModel,
         estPromptTokens: Math.ceil(
           Math.max(0, body.byteLength - Math.ceil((info.nativeImageBytes ?? 0) * 4 / 3)) /
             Math.max(1, o.charsPerToken),
@@ -3152,7 +3217,7 @@ export async function transformRequest(
     : 'full';
   const hybridTextMmu = effectiveImageCompress && opticalHistoryPolicy === 'hybrid';
   const breakerState = resolvedSessionKey
-    ? getCacheCircuitBreakerState(resolvedSessionKey, o.model ? { model: o.model } : undefined)
+    ? getCacheCircuitBreakerState(resolvedSessionKey, resolvedModel ? { model: resolvedModel } : undefined)
     : 'closed';
   const hygieneStats = textHygieneActive
     ? applyAnthropicTextHygiene(req, {
@@ -3167,7 +3232,7 @@ export async function transformRequest(
         enableMmu: o.stageToggles?.mmu,
         enableSkillLinker: hybridTextMmu ? false : o.stageToggles?.skillLinker,
         aggressiveToon: resolveTextHygieneMode(o.textHygiene) === 'on',
-        model: o.model,
+        model: resolvedModel,
         expectedOutputTokens: o.expectedOutputTokens,
         rawBodyBytes: body.byteLength,
         nativeImageBytes: Math.ceil((info.nativeImageBytes ?? 0) * 4 / 3),
@@ -3176,10 +3241,15 @@ export async function transformRequest(
         firstUserText: earlyFirstUser,
         sessionCacheCold: sessionState.cold,
         circuitBreakerState: breakerState,
+        transformBudgetMs: o.transformBudgetMs,
+        immutablePrefixHygiene: o.immutablePrefixHygiene,
         liveTailTexts: (!effectiveImageCompress || hybridTextMmu) ? extractAnthropicLiveTailTexts(req.messages) : undefined,
         appendTailHydration: (!effectiveImageCompress || hybridTextMmu) ? (blk) => appendAnthropicTailHydration(req, blk) : undefined,
       })
     : undefined;
+  if (hygieneStats) {
+    foldHygieneProvenance(info, hygieneStats, 'set');
+  }
   if (hygieneStats?.changed || hygieneStats?.tailHydrated) {
     info.textHygieneSavedChars = hygieneStats.savedChars;
     info.textHygieneSavedTokens = hygieneStats.savedTokens;
@@ -3200,7 +3270,7 @@ export async function transformRequest(
       info.outgoingTextChars = countOutgoingTextChars(req);
       return { body: new TextEncoder().encode(JSON.stringify(req)), info };
     }
-    info.reason = 'image_disabled';
+    info.reason = info.transformBudgetExceeded ? 'transform_budget_exceeded' : 'image_disabled';
     if (pinsRewrote) {
       info.outgoingTextChars = countOutgoingTextChars(req);
       return { body: new TextEncoder().encode(JSON.stringify(req)), info };

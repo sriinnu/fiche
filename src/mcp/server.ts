@@ -16,13 +16,12 @@ import { resolveOpticalHistoryPolicy } from '../core/transform.js';
 import { transformAnyRequest, countBillable, type RequestWire } from '../core/request-transform.js';
 import { supportsExplicitPromptCacheBreakpoint } from '../core/codex-cache.js';
 import { getGlobalMmuStore } from '../core/context-mmu.js';
+import { FICHE_VERSION } from '../core/version.js';
 import { defaultEventsFilePath, readTurnReport } from '../turn-report.js';
-
-declare const __FICHE_VERSION__: string | undefined;
 
 export const MCP_PROTOCOL = '2025-03-26';
 export const SERVER_NAME = 'fiche-mcp';
-export const SERVER_VERSION = typeof __FICHE_VERSION__ !== 'undefined' ? __FICHE_VERSION__ : '0.20.1';
+export const SERVER_VERSION = FICHE_VERSION;
 /** Hard cap for one MCP message. Larger frames are rejected, not buffered. */
 export const MCP_MAX_BYTES = 8 * 1024 * 1024;
 

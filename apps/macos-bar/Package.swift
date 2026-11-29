@@ -11,12 +11,23 @@ let package = Package(
         .macOS(.v14),
     ],
     products: [
+        .library(name: "FicheBarCore", targets: ["FicheBarCore"]),
         .executable(name: "FicheBar", targets: ["FicheBar"]),
     ],
     targets: [
+        .target(
+            name: "FicheBarCore",
+            path: "Sources/FicheBarCore"
+        ),
         .executableTarget(
             name: "FicheBar",
+            dependencies: ["FicheBarCore"],
             path: "Sources/FicheBar"
+        ),
+        .testTarget(
+            name: "FicheBarCoreTests",
+            dependencies: ["FicheBarCore"],
+            path: "Tests/FicheBarCoreTests"
         ),
     ]
 )

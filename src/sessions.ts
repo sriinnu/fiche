@@ -40,7 +40,7 @@ import {
   type BaselineWarmthPrev,
 } from './core/baseline.js';
 import { sessionAnchorText } from './core/session-state.js';
-import { anthropicReadRate, anthropicWriteRate5m, priceMode, resolvePriceRates } from './core/pricing.js';
+import { anthropicReadRate, anthropicWriteRate5m, priceMode, resolvePricing } from './core/pricing.js';
 import {
   computeOpenAIActualInputEff,
   computeOpenAISessionBaselineInputEff,
@@ -225,28 +225,32 @@ export async function aggregateSessions(
         ev.model,
         CACHE_TTL_SEC,
         pxShaG,
+        ev.prefix_attribution,
       );
       const measured = ev.baseline_probe_status === 'ok' && typeof baseline === 'number' && baseline > 0
         ? baseline
         : 0;
       const hygieneTok = ev.text_hygiene_saved_tokens ?? 0;
+      const hydrationTok = Math.max(0, ev.hydration_tokens ?? 0);
       const estimated = ev.compressed === true
-        && (((ev.image_tokens ?? 0) > 0 && (ev.baseline_imaged_tokens ?? 0) > 0) || hygieneTok > 0)
+        && (((ev.image_tokens ?? 0) > 0 && (ev.baseline_imaged_tokens ?? 0) > 0) || hygieneTok > 0 || hydrationTok > 0)
         ? Math.max(
             0,
             inp
               - (ev.image_tokens ?? 0)
               - (ev.native_injected_tokens ?? 0)
+              - hydrationTok
               + (ev.baseline_imaged_tokens ?? 0)
               + hygieneTok,
           )
         : 0;
       const gBaseline = measured || estimated;
       const clampedCached = Math.min(inp, Math.max(0, cached));
-      if (ev.compressed === true && haveUsage && gBaseline > 0) {
+      const gPricing = resolvePricing(ev.model, { promptTokens: inp });
+      if (ev.compressed === true && haveUsage && gBaseline > 0 && gPricing.priced) {
         let tokensSaved: number;
         if (priceMode() === 'kosha') {
-          const rates = resolvePriceRates(ev.model, { promptTokens: inp });
+          const rates = gPricing.rates;
           if (gWarmth.selfBusted) {
             const reused = Math.min(gBaseline, gWarmth.prevPrefixTokens);
             const baselineEff = reused * rates.read + (gBaseline - reused) * 1.0;
@@ -281,12 +285,16 @@ export async function aggregateSessions(
         ev.model,
         OPENAI_CACHE_TTL_SEC,
         pxShaO,
+        ev.prefix_attribution,
       );
       const hygieneTok = ev.text_hygiene_saved_tokens ?? 0;
+      const hydrationTok = Math.max(0, ev.hydration_tokens ?? 0);
+      const oPricing = resolvePricing(ev.model, { promptTokens: inp });
       if (
         ev.compressed === true &&
         haveUsage &&
-        ((ev.baseline_imaged_tokens ?? 0) > 0 || hygieneTok > 0)
+        oPricing.priced &&
+        ((ev.baseline_imaged_tokens ?? 0) > 0 || hygieneTok > 0 || hydrationTok > 0)
       ) {
         const actualEff = computeOpenAIActualInputEff(inp, cached, ev.model, cacheWrite);
         const baselineEff = computeOpenAISessionBaselineInputEff({
@@ -296,6 +304,7 @@ export async function aggregateSessions(
           baselineImagedTokens: ev.baseline_imaged_tokens ?? 0,
           nativeInjectedTokens: ev.native_injected_tokens ?? 0,
           textHygieneSavedTokens: hygieneTok,
+          hydrationTokens: hydrationTok,
           cacheWriteTokens: cacheWrite,
           model: ev.model,
           warmth: oWarmth,
@@ -355,10 +364,11 @@ export async function aggregateSessions(
     } else if (
       haveUsage &&
       ev.compressed === true &&
-      (ev.text_hygiene_saved_tokens ?? 0) > 0 &&
+      ((ev.text_hygiene_saved_tokens ?? 0) > 0 || (ev.hydration_tokens ?? 0) > 0) &&
       (ev.image_count ?? 0) === 0
     ) {
       const hygieneTok = ev.text_hygiene_saved_tokens ?? 0;
+      const hydrationTok = Math.max(0, ev.hydration_tokens ?? 0);
       const readRate = anthropicReadRate(ev.model);
       const writeRate = anthropicWriteRate5m(ev.model);
       const prev = warmth.get(id);
@@ -375,7 +385,7 @@ export async function aggregateSessions(
       let tokensSaved: number;
       if (warm && cr === 0) {
         const actualEff = computeActualInputEffWithCacheTier(inp, cc, cr, cc1h, cc5m, readRate, writeRate);
-        const unproxiedRaw = inp + cc + hygieneTok;
+        const unproxiedRaw = Math.max(0, inp + cc + hygieneTok - hydrationTok);
         const reusedTarget = prevCacheable > 0 ? prevCacheable : (prev?.observedCachedTokens ?? 0);
         if (reusedTarget > 0) {
           const reused = Math.min(unproxiedRaw, reusedTarget);
@@ -383,13 +393,15 @@ export async function aggregateSessions(
           const baselineEff = reused * readRate + (unproxiedRaw - reused) * createRate;
           tokensSaved = baselineEff - actualEff;
         } else {
-          tokensSaved = hygieneTok * readRate;
+          const createRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRate) : 1.0;
+          tokensSaved = hygieneTok * readRate - hydrationTok * createRate;
         }
       } else {
         const deltaWeight = cr > 0
           ? readRate
           : cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRate) : 1.0;
-        tokensSaved = hygieneTok * deltaWeight;
+        const newRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRate) : 1.0;
+        tokensSaved = hygieneTok * deltaWeight - hydrationTok * newRate;
       }
       s.tokensSavedEst += Math.round(tokensSaved);
       s.charsSaved += Math.round(tokensSaved * 4);

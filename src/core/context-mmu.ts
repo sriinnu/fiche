@@ -32,8 +32,8 @@ import type { CacheBreakpointMarker, TextEpochBlock } from './text-history.js';
 // Constants & Shared Helpers
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MAX_PAGES = 512;
-const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_PAGES = 4096;
+const DEFAULT_MAX_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_SKILL_PAGES = 256;
 const DEFAULT_MAX_SKILL_BYTES = 4 * 1024 * 1024;
 const MIN_MMU_PAGES = 64;
@@ -113,6 +113,11 @@ export function computeHorizonPaybackLimit(opts: {
 
 const TOKEN_CACHE_MAX = 2048;
 const tokenCountCache = new Map<string, number>();
+
+/** Whether `countTokensFast(text)` takes its exact o200k branch (mirrors its guard). */
+function countTokensFastIsExact(text: string): boolean {
+  return !text || (text.length <= TOKEN_EXACT_LIMIT && !hasLongUnbrokenBpeChunk(text));
+}
 
 function countTokensFast(text: string): number {
   if (!text) return 0;
@@ -3594,11 +3599,16 @@ export function foldMarkovianEpisodes(args: FoldMarkovianEpisodesArgs): FoldMark
       }
     }
     const effectiveTtlSec = Math.max(args.ttlSec ?? 0, coveringTtlSec) || undefined;
-    const epRates = effectiveTtlSec !== args.ttlSec
+    const rawEpRates = effectiveTtlSec !== args.ttlSec
       ? resolvePriceRates(args.model, { promptTokens: 0, ttlSec: effectiveTtlSec })
       : rates;
+    // Unpriced named model on warm cache (pricing.ts): refuse cache-invalidating
+    // fold when ratios are missing. Omitted `args.model` (unit tests without
+    // model context) falls back to conservative 0.5x/1x ratios for payback math.
+    if (!alreadySealed && !rawEpRates && args.model && args.sessionCacheCold !== true) continue;
+    const epRates = rawEpRates ?? { read: 0.5, write: 1, output: 4 };
 
-    if (!alreadySealed && args.sessionCacheCold !== true) {
+    if (!alreadySealed && rawEpRates && args.sessionCacheCold !== true) {
       const coalescedInWave =
         earliestNewInvalidationMsg !== undefined && firstReplacedMsg > earliestNewInvalidationMsg;
       let downstreamCachedTokens = 0;
@@ -3777,6 +3787,8 @@ export interface LinkSessionSkillsResult {
   readonly stubbedSkills: readonly string[];
   readonly savedChars: number;
   readonly savedTokens: number;
+  /** True when `savedTokens` came from chars/3.5 rather than exact o200k BPE. */
+  readonly savedTokensCharEstimated?: boolean;
 }
 
 interface ParsedSkillEntry {
@@ -4002,6 +4014,7 @@ export function linkSessionSkills(input: LinkSessionSkillsInput): LinkSessionSki
 
   const savedTokens = countTokensFast(input.text) - countTokensFast(rewritten);
   if (savedTokens < 100) return noop;
+  const savedTokensCharEstimated = !countTokensFastIsExact(input.text) || !countTokensFastIsExact(rewritten);
 
   if (shouldPinSelected) {
     input.pinnedStore?.set(sessionKey, catalogHash, toPin);
@@ -4028,6 +4041,7 @@ export function linkSessionSkills(input: LinkSessionSkillsInput): LinkSessionSki
     stubbedSkills: stubbedEntries.map((s) => s.entry.name),
     savedChars,
     savedTokens,
+    ...(savedTokensCharEstimated ? { savedTokensCharEstimated: true } : {}),
   };
 }
 

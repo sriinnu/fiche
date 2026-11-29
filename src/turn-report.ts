@@ -28,7 +28,7 @@ import {
   type OpenAIWarmthPrev,
 } from './core/openai-savings.js';
 import type { TrackEvent } from './core/tracker.js';
-import { anthropicReadRate, anthropicWriteRate5m, inputUsdPerMtok, priceMode, resolvePriceRates } from './core/pricing.js';
+import { anthropicReadRate, anthropicWriteRate5m, inputUsdPerMtok, priceMode, resolvePricing } from './core/pricing.js';
 import { eventLogFiles } from './file-tracker.js';
 
 const ASSUMED_INPUT_USD_PER_MTOK = 10.0;
@@ -174,6 +174,7 @@ function computeTurnSnapshotWithCache(
       }));
 
   const hygieneTok = Math.max(0, ev.text_hygiene_saved_tokens ?? 0);
+  const hydrationTok = Math.max(0, ev.hydration_tokens ?? 0);
   const baselineImaged = ev.baseline_imaged_tokens ?? Math.round((ev.compressed_chars ?? 0) / 4);
   const nativeTok = Math.max(0, ev.native_injected_tokens ?? 0);
   const imageTok = ev.image_tokens ?? 0;
@@ -181,7 +182,7 @@ function computeTurnSnapshotWithCache(
 
   const savedTokens = hasMeasuredBaseline
     ? Math.round((ev.baseline_tokens ?? 0) - inputTokens)
-    : Math.round(hygieneTok + imgSaved);
+    : Math.round(hygieneTok + imgSaved - hydrationTok);
 
   let weightedSaved = 0;
   if (isOpenAI) {
@@ -195,13 +196,17 @@ function computeTurnSnapshotWithCache(
       ev.model,
       OPENAI_CACHE_TTL_SEC,
       pxSha,
+      ev.prefix_attribution,
     );
     const priceCtx = { promptTokens: inp, at: eventMs };
-    const actualEff = inp > 0
-      ? computeOpenAIActualInputEff(inp, cachedTokens, ev.model, cacheWrite, priceCtx)
-      : 0;
-    if (hasMeasuredBaseline) {
-      const rates = resolvePriceRates(ev.model, priceCtx);
+    const oPricing = resolvePricing(ev.model, priceCtx);
+    if (!oPricing.priced) {
+      weightedSaved = 0;
+    } else if (hasMeasuredBaseline) {
+      const actualEff = inp > 0
+        ? computeOpenAIActualInputEff(inp, cachedTokens, ev.model, cacheWrite, priceCtx)
+        : 0;
+      const rates = oPricing.rates;
       if (oWarmth.selfBusted) {
         const unproxiedRaw = Math.max(0, ev.baseline_tokens!);
         const reused = Math.min(unproxiedRaw, oWarmth.prevPrefixTokens);
@@ -214,8 +219,9 @@ function computeTurnSnapshotWithCache(
       }
     } else if (
       inp > 0 &&
-      ((ev.compressed && (baselineImaged > 0 || (ev.compressed_chars ?? 0) > 0)) || hygieneTok > 0)
+      ((ev.compressed && (baselineImaged > 0 || (ev.compressed_chars ?? 0) > 0)) || hygieneTok > 0 || hydrationTok > 0)
     ) {
+      const actualEff = computeOpenAIActualInputEff(inp, cachedTokens, ev.model, cacheWrite, priceCtx);
       const baselineEff = computeOpenAISessionBaselineInputEff({
         inputTokens: inp,
         cachedTokens,
@@ -223,12 +229,13 @@ function computeTurnSnapshotWithCache(
         baselineImagedTokens: ev.compressed ? baselineImaged : 0,
         nativeInjectedTokens: ev.compressed ? nativeTok : 0,
         textHygieneSavedTokens: hygieneTok,
+        hydrationTokens: hydrationTok,
         cacheWriteTokens: cacheWrite,
         model: ev.model,
         warmth: oWarmth,
       });
       weightedSaved = baselineEff - actualEff;
-    } else if (hygieneTok > 0 || imgSaved !== 0) {
+    } else if (hygieneTok > 0 || hydrationTok > 0 || imgSaved !== 0) {
       weightedSaved = savedTokens;
     }
     if (warmthState && inputTokens > 0) {
@@ -259,14 +266,18 @@ function computeTurnSnapshotWithCache(
       ev.model,
       300,
       pxSha,
+      ev.prefix_attribution,
     );
     const priceCtx = { promptTokens: inp, at: eventMs };
-    const rates = resolvePriceRates(ev.model, priceCtx);
-    if (priceMode() === 'kosha') {
+    const gPricing = resolvePricing(ev.model, priceCtx);
+    if (!gPricing.priced) {
+      weightedSaved = 0;
+    } else if (priceMode() === 'kosha') {
+      const rates = gPricing.rates;
       if (
         gWarmth.selfBusted &&
         inp > 0 &&
-        (hasMeasuredBaseline || (ev.compressed && baselineImaged > 0) || hygieneTok > 0)
+        (hasMeasuredBaseline || (ev.compressed && baselineImaged > 0) || hygieneTok > 0 || hydrationTok > 0)
       ) {
         const unproxiedRaw = Math.max(0, hasMeasuredBaseline ? ev.baseline_tokens! : inp + savedTokens);
         const reused = Math.min(unproxiedRaw, gWarmth.prevPrefixTokens);
@@ -336,7 +347,7 @@ function computeTurnSnapshotWithCache(
       }
     } else if (savedTokens !== 0 && inputTokens > 0) {
       if (warm && cr === 0) {
-        const unproxiedRaw = inp + cc + savedTokens;
+        const unproxiedRaw = Math.max(0, inp + cc + hygieneTok - hydrationTok);
         const reusedTarget = prevCacheable > 0 ? prevCacheable : (warmthState?.anthropicObservedPrefix ?? 0);
         if (reusedTarget > 0) {
           const reused = Math.min(unproxiedRaw, reusedTarget);
@@ -344,13 +355,15 @@ function computeTurnSnapshotWithCache(
           const baselineEff = reused * readRate + (unproxiedRaw - reused) * createRate;
           weightedSaved = baselineEff - actualEff;
         } else {
-          weightedSaved = savedTokens * readRate;
+          const createRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRate) : 1.0;
+          weightedSaved = hygieneTok * readRate - hydrationTok * createRate;
         }
       } else {
         const deltaWeight = cr > 0
           ? readRate
           : cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRate) : 1.0;
-        weightedSaved = savedTokens * deltaWeight;
+        const newRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRate) : 1.0;
+        weightedSaved = (hygieneTok + imgSaved) * deltaWeight - hydrationTok * newRate;
       }
     } else {
       weightedSaved = savedTokens;

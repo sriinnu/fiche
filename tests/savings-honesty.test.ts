@@ -19,6 +19,7 @@
  * Run just this file:  pnpm vitest run tests/savings-honesty.test.ts
  */
 import { describe, expect, it } from 'vitest';
+import { UnpricedModelError } from '../src/core/pricing.js';
 import { computeBaselineInputEff, computeActualInputEff, CACHE_CREATE_RATE, CACHE_READ_RATE } from '../src/core/baseline.js';
 import {
   computeOpenAIBaselineInputEff,
@@ -167,7 +168,7 @@ describe('per-model pricing is applied correctly (Fable vs Opus vs GPT)', () => 
     expect(openAICacheReadRate('grok-4.5')).toBe(0.25);
     expect(openAICacheReadRate('claude-sonnet-5')).toBe(0.1);
     expect(openAICacheReadRate('gpt-4o')).not.toBe(0.1);
-    expect(openAICacheReadRate(undefined)).not.toBe(0.1);
+    expect(() => openAICacheReadRate(undefined)).toThrow(UnpricedModelError);
   });
 
   it('GPT and Anthropic read rates happen to coincide (0.1×) but are sourced independently', () => {

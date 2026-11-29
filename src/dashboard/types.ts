@@ -29,6 +29,11 @@ export interface ModelStatsPayload {
   raw_saved_tokens: number;
   saved_pct: number;
   saved_usd: number;
+  priced?: boolean;
+  price_source?: string;
+  usd_priced_requests?: number;
+  usd_unpriced_requests?: number;
+  hydration_tokens?: number;
   cliff_avoided_events: number;
   cliff_saved_usd: number;
 }
@@ -82,6 +87,21 @@ export interface StatsPayload {
   cliff_saved_usd?: number;
   text_hygiene_saved_tokens?: number;
   text_hygiene_saved_chars?: number;
+  hydration_tokens?: number;
+  baseline_sources?: Record<string, number>;
+  cohort_comparison?: Record<string, unknown>;
+  stage_latency_ms?: Record<string, { count: number; p50: number; p95: number; p99: number; max: number }>;
+  budget_exceeded_events?: number;
+  imaging_health?: Array<{
+    model: string;
+    state: 'ok' | 'suspect' | 'rejected';
+    consecutive_imaged_4xx: number;
+    last_imaged_status: number | null;
+    last_text_ok_at: number | null;
+    rejected_at: number | null;
+    rejected_until: number | null;
+    reason: string | null;
+  }>;
   allowed_models?: string[];
   enabled_providers?: string[];
   by_model?: Record<string, ModelStatsPayload>;

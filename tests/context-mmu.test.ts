@@ -763,8 +763,8 @@ describe('End-to-end Wire P0-P3 + Dashboard /api/mmu/* & /api/calibration', () =
         }),
       );
 
-    // Run Turn N against uncalibrated gemini-4-neon (text-tier P0-P3 engine)
-    const out1 = await transformGoogleGenerateContent(buildTurn(), 'gemini-4-neon', {
+    // Run Turn N against priced gemini-3.6-flash with imageCompress: false (text-tier P0-P3 engine)
+    const out1 = await transformGoogleGenerateContent(buildTurn(), 'gemini-3.6-flash', {
       compress: true,
       imageCompress: false,
     });
@@ -784,7 +784,7 @@ describe('End-to-end Wire P0-P3 + Dashboard /api/mmu/* & /api/calibration', () =
     // Now on Turn N+1, reference the paged-out symbol & stubbed skill in live tail!
     const out2 = await transformGoogleGenerateContent(
       buildTurn('Inspect verifyLedgerSignatureStrict and also check gcp-spark-troubleshooting guidance'),
-      'gemini-4-neon',
+      'gemini-3.6-flash',
       { compress: true, imageCompress: false },
     );
     const out2Text = new TextDecoder().decode(out2.body);

@@ -358,8 +358,8 @@ describe('CASI v3: PREPARED_LINES_CACHE & Recursive Histogram Diff', () => {
     expect(body.pageCount).toBe(1);
     expect(body.stats.activePages).toBe(1);
     expect(body.limits).toEqual({
-      maxPages: 512,
-      maxBytes: 16 * 1024 * 1024,
+      maxPages: 4096,
+      maxBytes: 32 * 1024 * 1024,
       persisted: false,
     });
     expect(body.prefixTape.stage2Hits).toBe(1);

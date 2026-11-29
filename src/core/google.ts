@@ -17,6 +17,7 @@ import {
   type RenderedImage,
 } from './render.js';
 import { geminiVisionTokens, hasGeminiMeasuredProfile, isGeminiModel, resolveGeminiProfile } from './gemini-model-profiles.js';
+import { forceImagesEnabled } from './reader-tier.js';
 import { bytesToBase64 } from './png.js';
 import {
   applyClientSessionIdentity,
@@ -50,6 +51,7 @@ import {
 } from './openai.js';
 import { extractFactSheetTokens, factSheetText, prepareFactSheet } from './factsheet.js';
 import { stripSchemaDescriptions } from './schema-strip.js';
+import { tapeHash64Hex } from './prefix-tape.js';
 import { relocateGooglePins } from './pin.js';
 import { compactPreview, verbatimTaskText } from './history.js';
 import { extractFaultSignalSnippet } from './context-mmu.js';
@@ -57,6 +59,7 @@ import { evaluateCliffAvoidance, gateRatesFor, priceMode, resolvePriceRates } fr
 import {
   applyGoogleTextHygiene,
   buildOpticalToolSealKey,
+  foldHygieneProvenance,
   isTextHygieneActive,
   resolveTextHygieneMode,
   type TextHygieneMode,
@@ -624,6 +627,7 @@ async function compressGoogleToolResults(
     sessionKey?: string;
     breakerState?: 'closed' | 'open' | 'half_open';
     slabCoveredText?: string;
+    allowUnmeasured?: boolean;
   },
 ): Promise<GoogleToolResultPlan> {
   const empty = (): GoogleToolResultPlan => ({
@@ -724,7 +728,7 @@ async function compressGoogleToolResults(
         continue;
       }
       const imageTokens = images.reduce(
-        (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height),
+        (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height, options.allowUnmeasured),
         0,
       );
       const sheet = options.slabCoveredText
@@ -815,6 +819,7 @@ async function planGoogleHistory(
     expectedOutputTokens?: number;
     sessionKey?: string;
     slabCoveredText?: string;
+    allowUnmeasured?: boolean;
   },
 ): Promise<GoogleHistoryPlan | null> {
   const profile = resolveGeminiProfile(modelName);
@@ -858,6 +863,8 @@ async function planGoogleHistory(
   let cliffAvoided: { at: number; multiplier: number; savedUsd: number } | undefined;
   const segmentPaysBack = (segBaselineTokens: number, segCollapsedTokens: number): boolean => {
     if (segCollapsedTokens >= segBaselineTokens) return false;
+    // Unpriced model (pricing.ts): no ratios to show a collapse pays back.
+    if (!rates) return false;
     const savedPerRead = (segBaselineTokens - segCollapsedTokens) * rates.read;
     if (!(savedPerRead > 0)) return false;
     const transitionCost = segCollapsedTokens * rates.write - segBaselineTokens * rates.read;
@@ -958,7 +965,7 @@ async function planGoogleHistory(
           ? renderSegSheet(cliffCtx.slabCoveredText, true)
           : renderSegSheet(coveredTokens);
         const segImageTokens = chunkImages.reduce(
-          (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height),
+          (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height, cliffCtx?.allowUnmeasured),
           0,
         );
         const segBaselineTokens = chunk.reduce((sum, unit) => sum + unit.baselineTokens, 0);
@@ -993,7 +1000,7 @@ async function planGoogleHistory(
   const baselineTokens = admitted.reduce((sum, unit) => sum + unit.baselineTokens, 0);
   if (!text || baselineTokens < profile.history.minCollapseTokens) return null;
   const imageTokens = images.reduce(
-    (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height),
+    (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height, cliffCtx?.allowUnmeasured),
     0,
   );
   const segSheets = segments.map((s) => s.factSheet).filter(Boolean);
@@ -1267,6 +1274,161 @@ function appendGoogleTailHydration(req: GoogleGenerateContentRequest, hydrationB
   req.contents.push({ role: 'user', parts: [{ text: hydrationBlock }] });
 }
 
+const GOOGLE_PREFIX_DIGESTS_CAP = 512;
+
+interface GooglePrefixSessionEntry {
+  systemDigest: string;
+  toolsDigest: string;
+  fullContentsDigest: string;
+  contentTurns: number;
+}
+
+const GOOGLE_PREFIX_DIGESTS = new Map<string, GooglePrefixSessionEntry>();
+
+/** Reset E10 Google session prefix digest state (tests). */
+export function resetGooglePrefixDigests(): void {
+  GOOGLE_PREFIX_DIGESTS.clear();
+}
+
+function measureGoogleParts(parts: unknown): { textChars: number; inlineImageChars: number } {
+  if (!Array.isArray(parts)) return { textChars: 0, inlineImageChars: 0 };
+  let textChars = 0;
+  let inlineImageChars = 0;
+  for (const raw of parts) {
+    if (!raw || typeof raw !== 'object') continue;
+    const p = raw as GooglePart;
+    if (typeof p.text === 'string') textChars += p.text.length;
+    if (p.inlineData && typeof p.inlineData.data === 'string') {
+      inlineImageChars += p.inlineData.data.length;
+    }
+    if (p.functionCall) {
+      try {
+        textChars += JSON.stringify(p.functionCall).length;
+      } catch {
+        // ignore cyclic fallback
+      }
+    }
+    if (p.functionResponse) {
+      try {
+        textChars += JSON.stringify(p.functionResponse).length;
+      } catch {
+        // ignore cyclic fallback
+      }
+    }
+  }
+  return { textChars, inlineImageChars };
+}
+
+function analyzeGoogleComposition(
+  req: GoogleGenerateContentRequest,
+  sessionKey: string | undefined,
+): NonNullable<TransformInfo['googleComposition']> {
+  const sysMeasure = measureGoogleParts(req.systemInstruction?.parts);
+  const systemChars = sysMeasure.textChars;
+  let inlineImageChars = sysMeasure.inlineImageChars;
+  let toolsChars = 0;
+  if (Array.isArray(req.tools)) {
+    try {
+      toolsChars += JSON.stringify(req.tools).length;
+    } catch {
+      // ignore
+    }
+  }
+  if (req.toolConfig !== undefined) {
+    try {
+      toolsChars += JSON.stringify(req.toolConfig).length;
+    } catch {
+      // ignore
+    }
+  }
+
+  const contents = Array.isArray(req.contents) ? req.contents : [];
+  let historyChars = 0;
+  let tailChars = 0;
+  const turnHashes: string[] = [];
+  let running = '';
+  for (let i = 0; i < contents.length; i++) {
+    const turn = contents[i];
+    const m = turn ? measureGoogleParts(turn.parts) : { textChars: 0, inlineImageChars: 0 };
+    inlineImageChars += m.inlineImageChars;
+    if (i === contents.length - 1) tailChars += m.textChars;
+    else historyChars += m.textChars;
+    let serializedTurn = '';
+    try {
+      serializedTurn = JSON.stringify(turn ?? null);
+    } catch {
+      serializedTurn = String(i);
+    }
+    running = tapeHash64Hex(`${running}\0${serializedTurn}`);
+    turnHashes.push(running);
+  }
+
+  let systemDigest: string;
+  try {
+    systemDigest = tapeHash64Hex(JSON.stringify(req.systemInstruction ?? null));
+  } catch {
+    systemDigest = tapeHash64Hex(String(systemChars));
+  }
+  let toolsDigest: string;
+  try {
+    toolsDigest = tapeHash64Hex(JSON.stringify({ tools: req.tools ?? null, toolConfig: req.toolConfig ?? null }));
+  } catch {
+    toolsDigest = tapeHash64Hex(String(toolsChars));
+  }
+  const latestTurnHash = turnHashes.length > 0 ? turnHashes[turnHashes.length - 1]! : '';
+  const prefixDigest = tapeHash64Hex(`${systemDigest}\0${toolsDigest}\0${latestTurnHash}`);
+
+  let prefixStable: boolean | null = null;
+  let firstMutatedSection: 'system' | 'tools' | 'history' | 'none' | null = null;
+  if (sessionKey) {
+    const prev = GOOGLE_PREFIX_DIGESTS.get(sessionKey);
+    if (prev) {
+      GOOGLE_PREFIX_DIGESTS.delete(sessionKey);
+      if (systemDigest !== prev.systemDigest) {
+        prefixStable = false;
+        firstMutatedSection = 'system';
+      } else if (toolsDigest !== prev.toolsDigest) {
+        prefixStable = false;
+        firstMutatedSection = 'tools';
+      } else if (prev.contentTurns > 0) {
+        const matchPrevHistory =
+          contents.length >= prev.contentTurns &&
+          turnHashes[prev.contentTurns - 1] === prev.fullContentsDigest;
+        prefixStable = matchPrevHistory;
+        firstMutatedSection = matchPrevHistory ? 'none' : 'history';
+      } else {
+        prefixStable = true;
+        firstMutatedSection = 'none';
+      }
+    }
+    GOOGLE_PREFIX_DIGESTS.set(sessionKey, {
+      systemDigest,
+      toolsDigest,
+      fullContentsDigest: latestTurnHash,
+      contentTurns: contents.length,
+    });
+    if (GOOGLE_PREFIX_DIGESTS.size > GOOGLE_PREFIX_DIGESTS_CAP) {
+      const oldest = GOOGLE_PREFIX_DIGESTS.keys().next().value;
+      if (oldest !== undefined) GOOGLE_PREFIX_DIGESTS.delete(oldest);
+    }
+  }
+
+  return {
+    systemChars,
+    toolsChars,
+    historyChars,
+    tailChars,
+    inlineImageChars,
+    totalChars: systemChars + toolsChars + historyChars + tailChars + inlineImageChars,
+    contentTurns: contents.length,
+    prefixDigest,
+    systemDigest,
+    toolsDigest,
+    prefixStable,
+    firstMutatedSection,
+  };
+}
+
 export async function transformGoogleGenerateContent(
   bodyBytes: Uint8Array,
   modelName: string,
@@ -1288,9 +1450,16 @@ export async function transformGoogleGenerateContent(
     clientSessionId?: string;
     clientSessionSource?: ClientSessionSource;
     claudeCodeSessionId?: string;
+    transformBudgetMs?: number;
+    immutablePrefixHygiene?: boolean;
   } = {},
 ): Promise<{ body: Uint8Array; info: TransformInfo }> {
+  const nowGoogleMs = (): number =>
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
   const isGemini = isGeminiModel(modelName);
+  const tParseGoogle = nowGoogleMs();
   const text = new TextDecoder().decode(bodyBytes);
   let parsed: unknown;
   try {
@@ -1314,11 +1483,15 @@ export async function transformGoogleGenerateContent(
   const req = (isEnvelope ? reqRecord.request : reqRecord) as GoogleGenerateContentRequest;
 
   const info = createDefaultInfo(modelName);
+  info.stageMs = { parse: Math.round(Math.max(0, nowGoogleMs() - tParseGoogle) * 10) / 10 };
+  const forcedOptical = isGemini && forceImagesEnabled();
   const measuredProfile = isGemini && hasGeminiMeasuredProfile(modelName);
+  const imageProfileAvailable = measuredProfile || forcedOptical;
   const firstUser = firstGoogleUserText(req.contents);
   const resolvedSessionKey = await applyClientSessionIdentity(info, firstUser, options);
+  info.googleComposition = analyzeGoogleComposition(req, resolvedSessionKey);
 
-  const infoMeasured = measuredProfile;
+  const infoMeasured = imageProfileAvailable;
   if (options.compress === false) {
     info.reason = 'compression_disabled';
     return infoMeasured
@@ -1336,7 +1509,7 @@ export async function transformGoogleGenerateContent(
   const nativeImageBytes = countGoogleInlineImageBytes(req);
 
   const opticalEnabled =
-    measuredProfile &&
+    imageProfileAvailable &&
     options.imageCompress !== false &&
     options.stageToggles?.optical !== false;
 
@@ -1370,9 +1543,12 @@ export async function transformGoogleGenerateContent(
       firstUserText: firstUser,
       sessionCacheCold: sessionState.cold,
       circuitBreakerState: breakerState,
+      transformBudgetMs: options.transformBudgetMs,
+      immutablePrefixHygiene: options.immutablePrefixHygiene,
       liveTailTexts: hygieneOpts.deep ? extractGoogleLiveTailTexts(req.contents) : undefined,
       appendTailHydration: hygieneOpts.deep ? (blk) => appendGoogleTailHydration(req, blk) : undefined,
     });
+    foldHygieneProvenance(info, hygieneStats, 'set');
     if (hygieneStats.changed || hygieneStats.tailHydrated) {
       info.textHygieneSavedChars = hygieneStats.savedChars;
       info.textHygieneSavedTokens = hygieneStats.savedTokens;
@@ -1396,19 +1572,23 @@ export async function transformGoogleGenerateContent(
     if (hygieneStats?.changed) {
       info.compressed = true;
       info.reason = 'text_hygiene';
-      return measuredProfile
-        ? withStampedThoughtSignatures(req, getPinBody(), info, isEnvelope ? reqRecord : undefined)
-        : { body: getPinBody(), info };
+      return imageProfileAvailable
+      ? withStampedThoughtSignatures(req, getPinBody(), info, isEnvelope ? reqRecord : undefined)
+      : { body: getPinBody(), info };
     }
     if (hygieneStats?.tailHydrated) {
       info.reason = 'mmu_hydrate';
-      return measuredProfile
+      return imageProfileAvailable
         ? withStampedThoughtSignatures(req, getPinBody(), info, isEnvelope ? reqRecord : undefined)
         : { body: getPinBody(), info };
     }
-    info.reason = !measuredProfile ? 'unsupported_model' : 'image_disabled';
+    info.reason = info.transformBudgetExceeded
+      ? 'transform_budget_exceeded'
+      : !imageProfileAvailable
+        ? 'unsupported_model'
+        : 'image_disabled';
     if (pinChars > 0) {
-      return measuredProfile
+      return imageProfileAvailable
         ? withStampedThoughtSignatures(req, getPinBody(), info, isEnvelope ? reqRecord : undefined)
         : { body: getPinBody(), info };
     }
@@ -1525,7 +1705,7 @@ export async function transformGoogleGenerateContent(
 
     staticImages = await renderTextToPngs(renderedText, cols, profile.style, profile.maxHeightPx);
     imageTokens = staticImages.reduce(
-      (total, image) => total + geminiVisionTokens(modelName, image.width, image.height),
+      (total, image) => total + geminiVisionTokens(modelName, image.width, image.height, forcedOptical),
       0,
     );
     textTokens = Math.max(
@@ -1599,6 +1779,7 @@ export async function transformGoogleGenerateContent(
           expectedOutputTokens: options.expectedOutputTokens,
           sessionKey: resolvedSessionKey ?? info.firstUserSha8,
           slabCoveredText: hasStaticCompression ? combinedRaw : undefined,
+          allowUnmeasured: forcedOptical,
         },
       );
   let contents = originalContents;
@@ -1661,6 +1842,7 @@ export async function transformGoogleGenerateContent(
         sessionKey: resolvedSessionKey,
         breakerState,
         slabCoveredText: hasStaticCompression ? combinedRaw : undefined,
+        allowUnmeasured: forcedOptical,
       });
   contents = toolResultPlan.contents;
 
@@ -1747,7 +1929,7 @@ export async function transformGoogleGenerateContent(
 
   if (historyPlan) {
       const historyImageTokens = historyPlan.images.reduce(
-        (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height),
+        (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height, forcedOptical),
         0,
       );
       info.imageTokens += historyImageTokens;
@@ -1780,7 +1962,7 @@ export async function transformGoogleGenerateContent(
 
   if (toolResultPlan.images.length > 0) {
     const resultImageTokens = toolResultPlan.images.reduce(
-      (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height),
+      (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height, forcedOptical),
       0,
     );
     info.imageTokens += resultImageTokens;

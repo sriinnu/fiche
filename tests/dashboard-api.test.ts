@@ -614,8 +614,8 @@ describe('GPT savings split', () => {
       dash.update(row('claude-mystery-9', 'kosha2') as never);
       stats = (await dash.serveStats().json()) as StatsPayload;
       // Opus row: actual 100 + 500, text 1000 + 10000, saved 10400 at $4.
-      // Mystery row: unpriced, keeps 0.1x (actual 1100) and stays out of dollars.
-      expect(stats.actual_input_weighted).toBe(600 + 1100);
+      // Mystery row: unpriced, gets zero weighted/USD credit (E2).
+      expect(stats.actual_input_weighted).toBe(600);
       expect(stats.saved_usd).toBe(0.0416);
       const pa = stats.pricing_assumptions as unknown as Record<string, unknown>;
       expect(pa.price_mode).toBe('kosha');

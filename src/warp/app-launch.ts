@@ -5,15 +5,26 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import {
+  CLI_AGENT_CATALOG,
+  DESKTOP_AGENT_CATALOG,
+  matchDesktopAgentSpec,
+  type CliAgentSpec,
+  type DesktopAgentSpec,
+  type DesktopAppFramework,
+} from '../core/agent-catalog.js';
 
 export interface ResolvedMacApp {
   readonly appPath: string;
   readonly executablePath: string;
   readonly appName: string;
+  readonly bundleId?: string;
+  readonly framework?: DesktopAppFramework;
   readonly isElectron: boolean;
+  readonly proxyFlagSupported?: boolean;
 }
 
 const DEFAULT_APP_SEARCH_DIRS = ['/Applications', join(homedir(), 'Applications')] as const;
@@ -26,8 +37,8 @@ function sanitizeExecutableName(raw: string): string | null {
   return exe;
 }
 
-/** Parse CFBundleExecutable from an XML Info.plist without requiring macOS `plutil`. */
-export function parseXmlBundleExecutable(infoPlistPath: string): string | null {
+/** Parse a string Info.plist key from XML Info.plist without requiring macOS `plutil`. */
+export function parseXmlPlistStringKey(infoPlistPath: string, keyName: string): string | null {
   let xml: string;
   try {
     xml = readFileSync(infoPlistPath, 'utf8');
@@ -35,26 +46,38 @@ export function parseXmlBundleExecutable(infoPlistPath: string): string | null {
     return null;
   }
   if (xml.startsWith('bplist')) return null;
-  const match = /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>([^<]+)<\/string>/i.exec(xml);
+  const escaped = keyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`<key>\\s*${escaped}\\s*</key>\\s*<string>([^<]+)</string>`, 'i').exec(xml);
   if (!match?.[1]) return null;
-  const decoded = match[1]
+  return match[1]
     .replaceAll('&lt;', '<')
     .replaceAll('&gt;', '>')
     .replaceAll('&quot;', '"')
     .replaceAll('&apos;', "'")
-    .replaceAll('&amp;', '&');
-  return sanitizeExecutableName(decoded);
+    .replaceAll('&amp;', '&')
+    .trim();
 }
 
-function readBundleExecutable(infoPlistPath: string): string | null {
-  const pl = spawnSync('plutil', ['-extract', 'CFBundleExecutable', 'raw', '-o', '-', '--', resolve(infoPlistPath)], {
+/** Parse CFBundleExecutable from an XML Info.plist without requiring macOS `plutil`. */
+export function parseXmlBundleExecutable(infoPlistPath: string): string | null {
+  const val = parseXmlPlistStringKey(infoPlistPath, 'CFBundleExecutable');
+  return val ? sanitizeExecutableName(val) : null;
+}
+
+function readBundlePlistString(infoPlistPath: string, keyName: string): string | null {
+  const pl = spawnSync('plutil', ['-extract', keyName, 'raw', '-o', '-', '--', resolve(infoPlistPath)], {
     encoding: 'utf8',
   });
   if (pl.status === 0) {
-    const exe = sanitizeExecutableName(pl.stdout ?? '');
-    if (exe) return exe;
+    const val = (pl.stdout ?? '').trim();
+    if (val) return val;
   }
-  return parseXmlBundleExecutable(infoPlistPath);
+  return parseXmlPlistStringKey(infoPlistPath, keyName);
+}
+
+function readBundleExecutable(infoPlistPath: string): string | null {
+  const exe = readBundlePlistString(infoPlistPath, 'CFBundleExecutable');
+  return exe ? sanitizeExecutableName(exe) : null;
 }
 
 function findAppBundlePath(spec: string, searchDirs: readonly string[]): string | null {
@@ -106,14 +129,27 @@ export function resolveMacAppBundle(
   const executablePath = join(appPath, 'Contents/MacOS', exeName);
   if (!existsSync(executablePath)) return null;
 
-  const isElectron =
+  const bundleId = readBundlePlistString(infoPlistPath, 'CFBundleIdentifier') ?? undefined;
+  const hasCodexFramework = existsSync(join(appPath, 'Contents/Frameworks/Codex Framework.framework'));
+  const hasElectronResources =
     existsSync(join(appPath, 'Contents/Frameworks/Electron Framework.framework')) ||
     existsSync(join(appPath, 'Contents/Resources/app.asar')) ||
     existsSync(join(appPath, 'Contents/Resources/app.asar.unpacked')) ||
-    existsSync(join(appPath, 'Contents/Frameworks/Codex Framework.framework'));
+    hasCodexFramework;
+  const matchedSpec = matchDesktopAgentSpec(appPath) ?? (bundleId ? matchDesktopAgentSpec(bundleId) : undefined);
+  const framework: DesktopAppFramework =
+    hasCodexFramework
+      ? 'codex'
+      : matchedSpec?.framework === 'tauri' || matchedSpec?.framework === 'native'
+        ? matchedSpec.framework
+        : hasElectronResources
+          ? (matchedSpec?.framework === 'codex' ? 'codex' : 'electron')
+          : 'native';
+  const isElectron = framework === 'electron' || framework === 'codex';
+  const proxyFlagSupported = isElectron && (matchedSpec?.proxyFlagSupported ?? true);
   const appName = basename(appPath).replace(/\.app$/i, '');
 
-  return { appPath, executablePath, appName, isElectron };
+  return { appPath, executablePath, appName, bundleId, framework, isElectron, proxyFlagSupported };
 }
 
 /** Build argv to launch a resolved macOS desktop app behind `fiche warp`. */
@@ -123,7 +159,8 @@ export function buildWarpAppArgs(
   extraArgs: readonly string[] = [],
   opts?: { spkiPins?: readonly string[]; proxyBypassList?: string },
 ): string[] {
-  if (app.isElectron) {
+  const useProxyFlag = app.proxyFlagSupported ?? app.isElectron;
+  if (useProxyFlag) {
     const args = [app.executablePath, `--proxy-server=${proxyUrl}`];
     if (opts?.proxyBypassList) {
       args.push(`--proxy-bypass-list=${opts.proxyBypassList}`);
@@ -137,7 +174,151 @@ export function buildWarpAppArgs(
   return [app.executablePath, ...extraArgs];
 }
 
-const CLI_WRAPPERS = ['claude', 'codex', 'ribhu', 'kimi', 'agy', 'gemini', 'opencode', 'cursor-agent', 'amp', 'pi', 'aider'] as const;
+export type AppControlExecFn = (
+  cmd: string,
+  args: readonly string[],
+) => { status: number | null; stdout: string; stderr: string };
+
+const defaultAppControlExec: AppControlExecFn = (cmd, args) => {
+  const r = spawnSync(cmd, args, { encoding: 'utf8' });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+};
+
+export function findRunningMacAppPids(
+  app: Pick<ResolvedMacApp, 'appPath'>,
+  execImpl: AppControlExecFn = defaultAppControlExec,
+): number[] {
+  const matchPrefix = `${app.appPath}/Contents/MacOS/`;
+  const res = execImpl('pgrep', ['-f', matchPrefix]);
+  if (res.status !== 0 && !res.stdout.trim()) return [];
+  const pids: number[] = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!/^\d+$/.test(trimmed)) continue;
+    const pid = Number(trimmed);
+    if (Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid) {
+      pids.push(pid);
+    }
+  }
+  return pids;
+}
+
+export async function quitMacAppGracefully(
+  app: Pick<ResolvedMacApp, 'appPath' | 'appName' | 'bundleId'>,
+  opts: {
+    readonly timeoutMs?: number;
+    readonly pollMs?: number;
+    readonly execImpl?: AppControlExecFn;
+    readonly sleepImpl?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<{ ok: boolean; exitedPids: number[]; remainingPids: number[] }> {
+  const exec = opts.execImpl ?? defaultAppControlExec;
+  const initialPids = findRunningMacAppPids(app, exec);
+  if (initialPids.length === 0) {
+    return { ok: true, exitedPids: [], remainingPids: [] };
+  }
+
+  const safeTarget = (app.bundleId ?? app.appName).replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+  const script = app.bundleId
+    ? `tell application id "${safeTarget}" to quit`
+    : `tell application "${safeTarget}" to quit`;
+  exec('osascript', ['-e', script]);
+
+  const timeoutMs = Math.max(0, opts.timeoutMs ?? 4_000);
+  const pollMs = Math.max(20, opts.pollMs ?? 200);
+  const sleep = opts.sleepImpl ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)));
+  const deadline = Date.now() + timeoutMs;
+
+  let remaining = findRunningMacAppPids(app, exec);
+  while (remaining.length > 0 && Date.now() < deadline) {
+    await sleep(pollMs);
+    remaining = findRunningMacAppPids(app, exec);
+  }
+  const remainingSet = new Set(remaining);
+  const exitedPids = initialPids.filter((pid) => !remainingSet.has(pid));
+  return {
+    ok: remaining.length === 0,
+    exitedPids,
+    remainingPids: remaining,
+  };
+}
+
+export interface DiscoveredCatalogDesktopAgent extends DesktopAgentSpec {
+  readonly installed: boolean;
+  readonly bundlePath: string | null;
+  readonly bundleId: string | null;
+}
+
+export interface DiscoveredCatalogCliAgent extends CliAgentSpec {
+  readonly installed: boolean;
+  readonly binaryPath: string | null;
+}
+
+export function discoverInstalledDesktopAgents(
+  searchDirs: readonly string[] = DEFAULT_APP_SEARCH_DIRS,
+): DiscoveredCatalogDesktopAgent[] {
+  return DESKTOP_AGENT_CATALOG.map((spec) => {
+    let resolved: ResolvedMacApp | null = null;
+    for (const alias of spec.bundleAliases) {
+      resolved = resolveMacAppBundle(alias, searchDirs);
+      if (resolved) break;
+    }
+    return {
+      ...spec,
+      ...(resolved?.framework ? { framework: resolved.framework } : {}),
+      installed: Boolean(resolved),
+      bundlePath: resolved?.appPath ?? null,
+      bundleId: resolved?.bundleId ?? spec.bundleIds[0] ?? null,
+    };
+  });
+}
+
+export function discoverInstalledCliAgents(
+  pathEnv: string = process.env.PATH ?? '',
+  extraDirs: readonly string[] = [
+    join(homedir(), '.local/bin'),
+    join(homedir(), '.kimi-code/bin'),
+    join(homedir(), '.opencode/bin'),
+    join(homedir(), '.antigravity/antigravity/bin'),
+    join(homedir(), '.volta/bin'),
+    join(homedir(), '.local/share/mise/shims'),
+    join(homedir(), '.bun/bin'),
+    join(homedir(), '.cargo/bin'),
+    join(homedir(), '.npm-global/bin'),
+    join(homedir(), '.pnpm-global/bin'),
+    join(homedir(), 'Library/pnpm'),
+    join(homedir(), 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+  ],
+): DiscoveredCatalogCliAgent[] {
+  const dirs = [...new Set([...pathEnv.split(':'), ...extraDirs].filter((d) => d.length > 0))];
+  const isExe = (p: string): boolean => {
+    try {
+      const st = statSync(p);
+      return st.isFile() && (st.mode & 0o111) !== 0;
+    } catch {
+      return false;
+    }
+  };
+  return CLI_AGENT_CATALOG.map((spec) => {
+    let binaryPath: string | null = null;
+    for (const dir of dirs) {
+      const candidate = join(dir, spec.command);
+      if (isExe(candidate)) {
+        binaryPath = candidate;
+        break;
+      }
+    }
+    return {
+      ...spec,
+      installed: binaryPath !== null,
+      binaryPath,
+    };
+  });
+}
+
+const CLI_WRAPPERS = CLI_AGENT_CATALOG.map((c) => c.command);
 
 /** Render POSIX zsh/bash shell helpers (or transparent wrappers when `--wrap` is set). */
 export function renderShellInitScript(opts: { wrap?: boolean; ficheBin?: string; port?: number } = {}): string {
