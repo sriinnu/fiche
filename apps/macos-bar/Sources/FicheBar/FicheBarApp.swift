@@ -125,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = hosting
         popover.contentSize = initialSize
         self.popover = popover
+        controller.setPopoverOpen(true)
 
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate()
@@ -136,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removePopoverDismissMonitors()
         let current = popover
         popover = nil
+        controller?.setPopoverOpen(false)
         current?.performClose(nil)
     }
 
@@ -215,12 +217,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let active = self.popover, closedID == ObjectIdentifier(active) else { return }
                 self.removePopoverDismissMonitors()
                 self.popover = nil
+                self.controller?.setPopoverOpen(false)
             }
         } else {
             Task { @MainActor [weak self] in
                 guard let self, let active = self.popover, closedID == ObjectIdentifier(active) else { return }
                 self.removePopoverDismissMonitors()
                 self.popover = nil
+                self.controller?.setPopoverOpen(false)
             }
         }
     }

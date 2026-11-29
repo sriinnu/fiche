@@ -187,7 +187,20 @@ interface SessionRecord extends ScopedLivenessRecord {
   foldedMarkovEpisodeIds?: string[];
   /** Frozen certificate bytes keyed by folded episode ID so page eviction never mutates replay. */
   foldedMarkovCertificates?: Record<string, string>;
+  /** In-memory only (never persisted): the previous request's inbound and
+   *  outbound prefix fingerprints per conversation thread, for the E1
+   *  prefix-change ledger. A daemon restart therefore yields `no_prior`. */
+  prefixLedger?: Map<string, PrefixLedgerEntry>;
 }
+
+/** One thread's last-sent request, as fingerprints (see prefix-attribution.ts). */
+export interface PrefixLedgerEntry {
+  readonly inbound: PrefixFingerprint;
+  readonly outbound: PrefixFingerprint;
+}
+
+/** Threads (main conversation + subagents sharing a session key) kept per session. */
+export const PREFIX_LEDGER_THREADS_MAX = 4;
 
 const sessions = new Map<string, SessionRecord>();
 
@@ -1371,9 +1384,38 @@ export function responseLeftNoCache(status: number, errorBody?: string): boolean
   return false;
 }
 
+import type { PrefixFingerprint } from './prefix-attribution.js';
 import { resetGlobalPrefixTape } from './prefix-tape.js';
 
 /** Test seam: drop all session state and any pending save. The store stays attached. */
+/**
+ * Store `next` as the latest request for (`sessionKey`, `threadKey`) and return
+ * the entry it replaces. `next === undefined` forgets the thread, so a request
+ * whose bytes could not be fingerprinted never becomes a stale comparison
+ * point. Never persisted and never schedules a save.
+ */
+export function exchangePrefixLedgerEntry(
+  sessionKey: string,
+  threadKey: string,
+  next: PrefixLedgerEntry | undefined,
+): PrefixLedgerEntry | undefined {
+  const rec = touch(sessionKey);
+  if (rec.lastSeenMs <= 0) rec.lastSeenMs = Date.now();
+  const ledger = rec.prefixLedger ?? new Map<string, PrefixLedgerEntry>();
+  const prev = ledger.get(threadKey);
+  ledger.delete(threadKey); // refresh LRU position
+  if (next) {
+    ledger.set(threadKey, next);
+    while (ledger.size > PREFIX_LEDGER_THREADS_MAX) {
+      const oldest = ledger.keys().next().value;
+      if (oldest === undefined) break;
+      ledger.delete(oldest);
+    }
+  }
+  rec.prefixLedger = ledger.size > 0 ? ledger : undefined;
+  return prev;
+}
+
 export function resetSessionState(): void {
   sessions.clear();
   if (saveTimer) {

@@ -20,6 +20,8 @@ export interface CompileResult {
   readonly changed: boolean;
   readonly savedChars: number;
   readonly savedTokens: number;
+  /** True when `savedTokens` came from chars/3.5 rather than exact o200k BPE. */
+  readonly savedTokensCharEstimated?: boolean;
   readonly schemaDagFactored?: boolean;
 }
 
@@ -95,6 +97,7 @@ const segmentedStaticPatternCache = new Map<string, {
   readonly origStaticChars: number;
   readonly savedChars: number;
   readonly savedTokens: number;
+  readonly savedTokensCharEstimated: boolean;
   readonly cost: number;
 }>();
 let segmentedStaticPatternCacheChars = 0;
@@ -118,16 +121,18 @@ export const VOLATILE_XML_TAGS: readonly string[] = [
 const VOLATILE_XML_TAG_SET = new Set<string>(VOLATILE_XML_TAGS);
 const VOLATILE_ATTR_SCAN_LIMIT = 1024;
 
-function estimateTokenPair(before: string, after: string): [number, number] {
+/** [before, after, charEstimated]: exact o200k when both sides are small and
+ *  free of long unbroken BPE runs, chars/3.5 otherwise. */
+function estimateTokenPair(before: string, after: string): [number, number, boolean] {
   if (
     before.length <= TOKEN_EXACT_LIMIT &&
     after.length <= TOKEN_EXACT_LIMIT &&
     !hasLongUnbrokenBpeChunk(before) &&
     !hasLongUnbrokenBpeChunk(after)
   ) {
-    return [gptTokenCount(before), gptTokenCount(after)];
+    return [gptTokenCount(before), gptTokenCount(after), false];
   }
-  return [Math.ceil(before.length / 3.5), Math.ceil(after.length / 3.5)];
+  return [Math.ceil(before.length / 3.5), Math.ceil(after.length / 3.5), true];
 }
 
 function normAlpha(s: string): string {
@@ -1607,7 +1612,7 @@ export function compileToolSchemas(
     storeSchemaCache({ result });
     return result;
   }
-  const [origTokens, nextTokens] = estimateTokenPair(origJson, nextJson);
+  const [origTokens, nextTokens, schemaCharEstimated] = estimateTokenPair(origJson, nextJson);
   const savedTokens = Math.max(0, origTokens - nextTokens);
   if (savedTokens < 40) {
     const result: CompileResult = { changed: false, savedChars: 0, savedTokens: 0 };
@@ -1622,6 +1627,7 @@ export function compileToolSchemas(
     changed: true,
     savedChars,
     savedTokens,
+    ...(schemaCharEstimated ? { savedTokensCharEstimated: true } : {}),
     ...(schemaDagFactored ? { schemaDagFactored: true } : {}),
   };
   storeSchemaCache({ result, compiledJson: nextJson });
@@ -1709,12 +1715,18 @@ export function compileStaticText(text: string): CompileTextResult {
   if (savedChars < 200 || savedChars < text.length * 0.05) {
     return storeStaticCache({ text, changed: false, savedChars: 0, savedTokens: 0 });
   }
-  const [origTokens, candTokens] = estimateTokenPair(text, candidate);
+  const [origTokens, candTokens, staticCharEstimated] = estimateTokenPair(text, candidate);
   const savedTokens = Math.max(0, origTokens - candTokens);
   if (savedTokens <= 0) {
     return storeStaticCache({ text, changed: false, savedChars: 0, savedTokens: 0 });
   }
-  return storeStaticCache({ text: candidate, changed: true, savedChars, savedTokens });
+  return storeStaticCache({
+    text: candidate,
+    changed: true,
+    savedChars,
+    savedTokens,
+    ...(staticCharEstimated ? { savedTokensCharEstimated: true } : {}),
+  });
 }
 
 interface SegmentedParaInfo {
@@ -1764,7 +1776,13 @@ export function compileSegmentedStaticText(text: string): CompileTextResult {
     }
     let si = 0;
     const rebuilt = islands.map((isl) => (isl.volatile ? isl.text : cached.compiledStatic[si++]!)).join('');
-    return { text: rebuilt, changed: true, savedChars: cached.savedChars, savedTokens: cached.savedTokens };
+    return {
+      text: rebuilt,
+      changed: true,
+      savedChars: cached.savedChars,
+      savedTokens: cached.savedTokens,
+      ...(cached.savedTokensCharEstimated ? { savedTokensCharEstimated: true } : {}),
+    };
   }
 
   let immutableStaticCount = 0;
@@ -1785,7 +1803,12 @@ export function compileSegmentedStaticText(text: string): CompileTextResult {
     }
   }
 
-  const storePatternCache = (compiledStatic: readonly string[], savedChars: number, savedTokens: number): void => {
+  const storePatternCache = (
+    compiledStatic: readonly string[],
+    savedChars: number,
+    savedTokens: number,
+    savedTokensCharEstimated: boolean,
+  ): void => {
     const cost = staticCacheKey.length + compiledStatic.reduce((sum, s) => sum + s.length, 0);
     if (cost <= COMPILER_CACHE_MAX_CHARS) {
       const prev = segmentedStaticPatternCache.get(staticCacheKey);
@@ -1800,7 +1823,14 @@ export function compileSegmentedStaticText(text: string): CompileTextResult {
         segmentedStaticPatternCache.delete(oldestKey);
         if (oldest) segmentedStaticPatternCacheChars -= oldest.cost;
       }
-      segmentedStaticPatternCache.set(staticCacheKey, { compiledStatic, origStaticChars, savedChars, savedTokens, cost });
+      segmentedStaticPatternCache.set(staticCacheKey, {
+        compiledStatic,
+        origStaticChars,
+        savedChars,
+        savedTokens,
+        savedTokensCharEstimated,
+        cost,
+      });
       segmentedStaticPatternCacheChars += cost;
     }
   };
@@ -1991,14 +2021,20 @@ export function compileSegmentedStaticText(text: string): CompileTextResult {
 
   const candidate = outIslands.join('');
   const savedChars = text.length - candidate.length;
-  const [origStaticTokens, candStaticTokens] = estimateTokenPair(
+  const [origStaticTokens, candStaticTokens, segCharEstimated] = estimateTokenPair(
     staticIslands.join('\n'),
     compiledStaticOut.join('\n'),
   );
   const savedTokens = Math.max(0, origStaticTokens - candStaticTokens);
-  storePatternCache(compiledStaticOut, savedChars, savedTokens);
+  storePatternCache(compiledStaticOut, savedChars, savedTokens, segCharEstimated);
   if (savedChars < 150 || savedChars < origStaticChars * 0.03 || savedTokens <= 0) {
     return { text, changed: false, savedChars: 0, savedTokens: 0 };
   }
-  return { text: candidate, changed: true, savedChars, savedTokens };
+  return {
+    text: candidate,
+    changed: true,
+    savedChars,
+    savedTokens,
+    ...(segCharEstimated ? { savedTokensCharEstimated: true } : {}),
+  };
 }

@@ -315,11 +315,14 @@ describe('cliff avoidance, kosha pricing & multi-provider support', () => {
     setAllowedModelBases(['gpt-5.6-sol', 'gemini']);
 
     const wSelfBust = deriveOpenAIBaselineWarmth(
-      { ts: 1000, cachedOrPrefixTokens: 20_000, prefixSha: 'sys1', model: 'gpt-5.6-sol' },
+      { ts: 1000, cachedOrPrefixTokens: 20_000, prefixSha: 'sys1', pxPrefixSha: 'px1', model: 'gpt-5.6-sol' },
       1050,
       0,
       'sys1',
       'gpt-5.6-sol',
+      300,
+      'px2',
+      'fiche',
     );
     expect(wSelfBust.selfBusted).toBe(true);
 

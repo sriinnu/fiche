@@ -62,6 +62,7 @@ export const GEMINI_PROFILE: GptModelProfile = {
 };
 
 const GEMINI_MEASURED_PROFILES: Readonly<Record<string, GptModelProfile>> = {
+  'gemini-3-pro': GEMINI_LEGACY_PROFILE,
   'gemini-3.6-flash': GEMINI_LEGACY_PROFILE,
   'gemini-3.7-flash': GEMINI_LEGACY_PROFILE,
   'gemini-3.8-flash': GEMINI_LEGACY_PROFILE,
@@ -126,12 +127,18 @@ export function resolveGeminiProfile(model?: string | null): GptModelProfile {
 }
 
 /** Gemini image tokens for any supported Gemini model using the validated
- *  flat-regime tile geometry (1,078 image tokens for 1568x728). */
-export function geminiVisionTokens(model: string, w: number, h: number): number {
+ *  flat-regime tile geometry (1,078 image tokens for 1568x728). Pass
+ *  `allowUnmeasured: true` only when `FICHE_FORCE_IMAGES` overrides the reader veto. */
+export function geminiVisionTokens(
+  model: string,
+  w: number,
+  h: number,
+  allowUnmeasured: boolean = false,
+): number {
   if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
     throw new Error(`Invalid Gemini image dimensions: ${w}x${h}`);
   }
-  if (!hasGeminiMeasuredProfile(model)) {
+  if (!hasGeminiMeasuredProfile(model) && !(allowUnmeasured && isGeminiModel(model))) {
     throw new Error(`Unsupported Gemini model for image tokens: ${model}`);
   }
   const prof = resolveGeminiProfile(model);

@@ -114,6 +114,7 @@ struct HealthResponse: Decodable, Sendable, Equatable {
     let allowedModels: [String]?
     let enabledProviders: [String]?
     let eventsFile: String?
+    let activeRequests: Int?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
@@ -129,6 +130,7 @@ struct HealthResponse: Decodable, Sendable, Equatable {
         self.allowedModels = c.firstStringArray("allowed_models", "allowedModels")
         self.enabledProviders = c.firstStringArray("enabled_providers", "enabledProviders")
         self.eventsFile = c.firstString("events_file", "eventsFile")
+        self.activeRequests = c.firstInt("active_requests", "activeRequests")
     }
 }
 
@@ -313,6 +315,23 @@ struct ModelStats: Decodable, Sendable, Equatable {
     }
 }
 
+struct ImagingHealthItem: Decodable, Sendable, Equatable {
+    let model: String
+    let state: String
+    let consecutiveImaged4xx: Int
+    let lastImagedStatus: Int?
+    let reason: String?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.model = c.firstString("model") ?? ""
+        self.state = c.firstString("state") ?? "ok"
+        self.consecutiveImaged4xx = c.firstInt("consecutive_imaged_4xx", "consecutiveImaged4xx") ?? 0
+        self.lastImagedStatus = c.firstInt("last_imaged_status", "lastImagedStatus")
+        self.reason = c.firstString("reason")
+    }
+}
+
 struct ProxyStatsResponse: Decodable, Sendable, Equatable {
     let requests: Int
     let compressedRequests: Int
@@ -331,6 +350,8 @@ struct ProxyStatsResponse: Decodable, Sendable, Equatable {
     let compressionEnabled: Bool?
     let renderCache: RenderCacheStats?
     let pricingAssumptions: PricingAssumptions?
+    let imagingHealth: [ImagingHealthItem]
+    let hydrationTokens: Int
     let allowedModels: [String]?
     let byModel: [String: ModelStats]
     let today: DailySavingsPoint?
@@ -362,6 +383,8 @@ struct ProxyStatsResponse: Decodable, Sendable, Equatable {
         self.compressionEnabled = c.firstBool("compression_enabled", "compressionEnabled")
         self.renderCache = try? c.decodeIfPresent(RenderCacheStats.self, forKey: DynamicCodingKey("render_cache"))
         self.pricingAssumptions = try? c.decodeIfPresent(PricingAssumptions.self, forKey: DynamicCodingKey("pricing_assumptions"))
+        self.imagingHealth = (try? c.decodeIfPresent([ImagingHealthItem].self, forKey: DynamicCodingKey("imaging_health"))) ?? []
+        self.hydrationTokens = c.firstInt("hydration_tokens", "hydrationTokens") ?? 0
         self.allowedModels = c.firstStringArray("allowed_models", "allowedModels")
         self.byModel = (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("by_model")))
             ?? (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("byModel")))
@@ -468,6 +491,50 @@ struct CompressionToggleResponse: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.compressionEnabled = c.firstBool("compression_enabled", "compressionEnabled", "enabled") ?? true
+    }
+}
+
+// MARK: - `fiche service self-heal --json`
+
+struct SelfHealPendingSoak: Decodable, Sendable, Equatable {
+    let version: String
+    let cutoverAtMs: Double
+    let soakMs: Double
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.version = c.firstString("version") ?? ""
+        self.cutoverAtMs = c.firstDouble("cutover_at_ms", "cutoverAtMs") ?? 0
+        self.soakMs = c.firstDouble("soak_ms", "soakMs") ?? 60_000
+    }
+}
+
+struct SelfHealStatusResponse: Decodable, Sendable, Equatable {
+    let ok: Bool
+    let action: String
+    let reason: String
+    let checkOnly: Bool
+    let installOrigin: String
+    let cliVersion: String
+    let daemonVersion: String?
+    let targetVersion: String?
+    let latestAvailable: String?
+    let quarantinedVersions: [String]
+    let pendingSoak: SelfHealPendingSoak?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.ok = c.firstBool("ok") ?? false
+        self.action = c.firstString("action") ?? "unknown"
+        self.reason = c.firstString("reason") ?? ""
+        self.checkOnly = c.firstBool("check_only", "checkOnly") ?? true
+        self.installOrigin = c.firstString("install_origin", "installOrigin") ?? "unknown"
+        self.cliVersion = c.firstString("cli_version", "cliVersion") ?? ""
+        self.daemonVersion = c.firstString("daemon_version", "daemonVersion")
+        self.targetVersion = c.firstString("target_version", "targetVersion")
+        self.latestAvailable = c.firstString("latest_available", "latestAvailable")
+        self.quarantinedVersions = c.firstStringArray("quarantined_versions", "quarantinedVersions") ?? []
+        self.pendingSoak = try? c.decodeIfPresent(SelfHealPendingSoak.self, forKey: DynamicCodingKey("pending_soak"))
     }
 }
 

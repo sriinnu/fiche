@@ -289,17 +289,77 @@ case "${SIGN_MODE}" in
     ;;
 esac
 
+echo "==> Verifying staged bundle ${APP_DIR}..."
+test -x "${APP_DIR}/Contents/MacOS/${APP_NAME}"
+plutil -lint "${APP_DIR}/Contents/Info.plist" >/dev/null
+if [[ "${SIGN_MODE}" != "none" ]]; then
+  codesign --verify --deep --strict "${APP_DIR}"
+fi
+
 if [[ "${INSTALL}" -eq 1 ]]; then
   TARGET_APP="/Applications/${APP_NAME}.app"
-  echo "==> Installing to ${TARGET_APP}..."
-  if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
-    pkill -x "${APP_NAME}" || true
-    sleep 0.4
+  STAGING_APP="/Applications/.${APP_NAME}.app.staging.$$"
+  PREV_APP="/Applications/.${APP_NAME}.app.prev.$$"
+
+  cleanup_swap() {
+    rm -rf "${STAGING_APP}" "${ICONSET_DIR}" 2>/dev/null || true
+  }
+  trap cleanup_swap EXIT
+
+  echo "==> Staging verified ${APP_NAME}.app alongside running bundle..."
+  rm -rf "${STAGING_APP}" "${PREV_APP}"
+  ditto "${APP_DIR}" "${STAGING_APP}"
+  if [[ "${SIGN_MODE}" != "none" ]]; then
+    codesign --verify --deep --strict "${STAGING_APP}"
   fi
-  rm -rf "${TARGET_APP}"
-  ditto "${APP_DIR}" "${TARGET_APP}"
-  echo "==> Launching ${TARGET_APP}..."
-  open -a "${TARGET_APP}"
+
+  # Gracefully quit existing FicheBar only after staging is verified.
+  if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+    osascript -e "tell application \"${APP_NAME}\" to quit" >/dev/null 2>&1 || true
+    for _ in $(seq 1 15); do
+      pgrep -x "${APP_NAME}" >/dev/null 2>&1 || break
+      sleep 0.2
+    done
+    if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+      pkill -x "${APP_NAME}" || true
+      sleep 0.4
+    fi
+  fi
+
+  rollback_app() {
+    echo "ERROR: Newly swapped ${TARGET_APP} failed to launch; rolling back to previous bundle..." >&2
+    rm -rf "${TARGET_APP}"
+    if [[ -d "${PREV_APP}" ]]; then
+      mv "${PREV_APP}" "${TARGET_APP}"
+      open -a "${TARGET_APP}" || true
+    fi
+    exit 1
+  }
+
+  if [[ -d "${TARGET_APP}" ]]; then
+    mv "${TARGET_APP}" "${PREV_APP}"
+  fi
+  if ! mv "${STAGING_APP}" "${TARGET_APP}"; then
+    rollback_app
+  fi
+
+  echo "==> Launching ${TARGET_APP} and verifying readiness..."
+  if ! open -a "${TARGET_APP}"; then
+    rollback_app
+  fi
+  LAUNCHED=0
+  for _ in $(seq 1 25); do
+    if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+      LAUNCHED=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "${LAUNCHED}" -ne 1 ]]; then
+    rollback_app
+  fi
+  rm -rf "${PREV_APP}"
+  echo "==> Swapped and verified ${TARGET_APP} cleanly."
 else
   echo "==> Built ${APP_DIR} (--no-install)"
 fi

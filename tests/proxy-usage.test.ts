@@ -340,7 +340,9 @@ describe('proxy usage extraction', () => {
     expect(upstreamRequests).toHaveLength(1);
     expect(await upstreamRequests[0]!.text()).toBe(body);
     expect(captured?.info?.compressed).toBe(false);
-    expect(captured?.info?.reason).toBe('unsupported_model');
+    expect(captured?.info?.scope).toBe('hygiene_only');
+    expect(captured?.info?.opticalOutcome).toBe('not_eligible');
+    expect(captured?.info?.reason).toBe('hygiene_no_change');
   });
 
   it('classifies bypassed Gemini traffic as Google without probing', async () => {

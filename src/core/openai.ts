@@ -48,6 +48,7 @@ import {
   applyOpenAIChatTextHygiene,
   applyOpenAIResponsesTextHygiene,
   buildOpticalToolSealKey,
+  foldHygieneProvenance,
   isTextHygieneActive,
   resolveTextHygieneMode,
   type TextHygieneMode,
@@ -2118,6 +2119,7 @@ export async function transformOpenAIChatCompletions(
   if (hygieneStats?.changed || hygieneStats?.tailHydrated) {
     info.textHygieneSavedChars = hygieneStats.savedChars;
     info.textHygieneSavedTokens = hygieneStats.savedTokens;
+    foldHygieneProvenance(info, hygieneStats, 'set');
     info.textHygieneBlocks = hygieneStats.blocks;
     info.textHygieneStages = [...hygieneStats.stages];
     if (hygieneStats.cliffAvoided) info.cliffAvoided = hygieneStats.cliffAvoided;
@@ -2170,6 +2172,7 @@ export async function transformOpenAIChatCompletions(
     }
     targetInfo.textHygieneSavedChars = (targetInfo.textHygieneSavedChars ?? 0) + fb.savedChars;
     targetInfo.textHygieneSavedTokens = (targetInfo.textHygieneSavedTokens ?? 0) + fb.savedTokens;
+    foldHygieneProvenance(targetInfo, fb, 'add');
     targetInfo.textHygieneBlocks = (targetInfo.textHygieneBlocks ?? 0) + fb.blocks;
     targetInfo.textHygieneStages = [...new Set([...(targetInfo.textHygieneStages ?? []), ...fb.stages])];
     if (!targetInfo.cliffAvoided && fb.cliffAvoided) targetInfo.cliffAvoided = fb.cliffAvoided;
@@ -2748,6 +2751,7 @@ export async function transformOpenAIResponses(
   if (hygieneStats?.changed || hygieneStats?.tailHydrated) {
     info.textHygieneSavedChars = hygieneStats.savedChars;
     info.textHygieneSavedTokens = hygieneStats.savedTokens;
+    foldHygieneProvenance(info, hygieneStats, 'set');
     info.textHygieneBlocks = hygieneStats.blocks;
     info.textHygieneStages = [...hygieneStats.stages];
     if (hygieneStats.cliffAvoided) info.cliffAvoided = hygieneStats.cliffAvoided;
@@ -2795,6 +2799,7 @@ export async function transformOpenAIResponses(
     cachedPinOutgoingResp = undefined;
     info.textHygieneSavedChars = (info.textHygieneSavedChars ?? 0) + fb.savedChars;
     info.textHygieneSavedTokens = (info.textHygieneSavedTokens ?? 0) + fb.savedTokens;
+    foldHygieneProvenance(info, fb, 'add');
     info.textHygieneBlocks = (info.textHygieneBlocks ?? 0) + fb.blocks;
     info.textHygieneStages = [...new Set([...(info.textHygieneStages ?? []), ...fb.stages])];
     if (!info.cliffAvoided && fb.cliffAvoided) info.cliffAvoided = fb.cliffAvoided;
@@ -2990,6 +2995,7 @@ export async function transformOpenAIResponses(
     cachedPinOutgoingResp = undefined;
     info.textHygieneSavedChars = (info.textHygieneSavedChars ?? 0) + fb.savedChars;
     info.textHygieneSavedTokens = (info.textHygieneSavedTokens ?? 0) + fb.savedTokens;
+    foldHygieneProvenance(info, fb, 'add');
     info.textHygieneBlocks = (info.textHygieneBlocks ?? 0) + fb.blocks;
     const mergedStages = new Set([...(info.textHygieneStages ?? []), ...fb.stages]);
     info.textHygieneStages = [...mergedStages];

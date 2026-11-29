@@ -6,6 +6,10 @@
 
 import type { ProxyEvent } from './proxy.js';
 import { bytesToBase64 } from './png.js';
+import type { FicheScope, HygieneOutcome, OpticalOutcome } from './outcome.js';
+import type { PrefixAttribution, PrefixSection, PrefixUnknownReason } from './prefix-attribution.js';
+import type { PriceSource } from './pricing.js';
+import type { BaselineSource } from './transform.js';
 
 /** Flat record persisted per request. Adding a field is non-breaking for readers. */
 export interface TrackEvent {
@@ -24,6 +28,18 @@ export interface TrackEvent {
   // From TransformInfo:
   compressed?: boolean;
   reason?: string;
+  /** Per-stage outcomes (E8), price provenance (E2), baseline provenance (E5),
+   *  and prefix-change attribution (E1a). */
+  scope?: FicheScope;
+  optical_outcome?: OpticalOutcome;
+  hygiene_outcome?: HygieneOutcome;
+  priced?: boolean;
+  price_source?: PriceSource;
+  baseline_source?: BaselineSource;
+  prefix_attribution?: PrefixAttribution;
+  prefix_unknown_reason?: PrefixUnknownReason;
+  prefix_first_change_section?: PrefixSection;
+  prefix_first_change_index?: number;
   orig_chars?: number;
   /** Text-chars replaced by image blocks (slab + reminders + tool_results).
    *  Compare with image_count: textTokens(n/4) vs imageTokens(n×2500). */
@@ -49,6 +65,9 @@ export interface TrackEvent {
   /** Chars/tokens removed by prefix-safe deterministic tool-output hygiene. */
   text_hygiene_saved_chars?: number;
   text_hygiene_saved_tokens?: number;
+  text_hygiene_char_estimated_tokens?: number;
+  hydration_tokens?: number;
+  hydration_char_estimated_tokens?: number;
   text_hygiene_blocks?: number;
   text_hygiene_stages?: string[];
   /** Set when compression pulled the prompt below a long-context pricing cliff. */
@@ -268,6 +287,16 @@ export function toTrackEvent(ev: ProxyEvent): TrackEvent {
   if (info) {
     if (info.compressed !== undefined) out.compressed = info.compressed;
     if (info.reason) out.reason = info.reason;
+    if (info.scope) out.scope = info.scope;
+    if (info.opticalOutcome) out.optical_outcome = info.opticalOutcome;
+    if (info.hygieneOutcome) out.hygiene_outcome = info.hygieneOutcome;
+    if (info.priced !== undefined) out.priced = info.priced;
+    if (info.priceSource) out.price_source = info.priceSource;
+    if (info.baselineSource) out.baseline_source = info.baselineSource;
+    if (info.prefixAttribution) out.prefix_attribution = info.prefixAttribution;
+    if (info.prefixUnknownReason) out.prefix_unknown_reason = info.prefixUnknownReason;
+    if (info.prefixFirstChangeSection) out.prefix_first_change_section = info.prefixFirstChangeSection;
+    if (info.prefixFirstChangeIndex !== undefined) out.prefix_first_change_index = info.prefixFirstChangeIndex;
     if (info.origChars !== undefined) out.orig_chars = info.origChars;
     if (info.compressedChars !== undefined && info.compressedChars > 0) {
       out.compressed_chars = info.compressedChars;
@@ -295,6 +324,15 @@ export function toTrackEvent(ev: ProxyEvent): TrackEvent {
     }
     if ((info.textHygieneSavedTokens ?? 0) > 0) {
       out.text_hygiene_saved_tokens = info.textHygieneSavedTokens;
+    }
+    if ((info.textHygieneCharEstimatedTokens ?? 0) > 0) {
+      out.text_hygiene_char_estimated_tokens = info.textHygieneCharEstimatedTokens;
+    }
+    if ((info.hydrationTokens ?? 0) > 0) {
+      out.hydration_tokens = info.hydrationTokens;
+    }
+    if ((info.hydrationCharEstimatedTokens ?? 0) > 0) {
+      out.hydration_char_estimated_tokens = info.hydrationCharEstimatedTokens;
     }
     if ((info.textHygieneBlocks ?? 0) > 0) {
       out.text_hygiene_blocks = info.textHygieneBlocks;

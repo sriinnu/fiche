@@ -9,6 +9,7 @@ private func cProcPidPath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buf
 
 private enum DefaultsKey {
     static let autoStartDaemon = "autoStartDaemon"
+    static let autoHealEnabled = "autoHealEnabled"
     static let daemonPort = "daemonPort"
     static let pollIntervalSeconds = "pollIntervalSeconds"
     static let theme = "ficheBarTheme"
@@ -118,6 +119,12 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    @Published var autoHealEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(autoHealEnabled, forKey: DefaultsKey.autoHealEnabled)
+        }
+    }
+
     @Published var daemonPort: Int {
         didSet {
             let clamped = min(max(daemonPort, 1024), 65_535)
@@ -185,6 +192,10 @@ final class DaemonController: ObservableObject {
     @Published private(set) var isSyncingKosha: Bool = false
     @Published private(set) var koshaSyncStage: String? = nil
     @Published private(set) var lastKoshaSyncSummary: String? = nil
+    @Published private(set) var isSelfHealing: Bool = false
+    @Published private(set) var selfHealStatus: SelfHealStatusResponse? = nil
+    @Published private(set) var lastSelfHealSummary: String? = nil
+    @Published private(set) var isPopoverOpen: Bool = false
     @Published private(set) var transientNotice: String? = nil
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var daemonError: String?
@@ -216,6 +227,7 @@ final class DaemonController: ObservableObject {
     private var consecutivePollTimeouts: Int = 0
     private var discoveryGeneration: Int = 0
     private var koshaGeneration: Int = 0
+    private var lastSelfHealCheckAt: Date?
     private var isUpdatingShellAutoWrap: Bool = false
     private var confirmedAllowedModels: [String] = []
     private var confirmedProviders: [ProviderDescriptor] = ProviderDescriptor.fallbackDefaults
@@ -229,6 +241,13 @@ final class DaemonController: ObservableObject {
     nonisolated private static let zdotdirProbeCache = ZdotdirProbeCache()
 
     private static let maxTransientTimeoutsBeforeOffline = 3
+    private static let selfHealCheckInterval: TimeInterval = 300.0
+    private static let selfHealSoakCheckInterval: TimeInterval = 30.0
+    private static let readinessPollIterations = 100 // 25s @ 250ms, matching SERVICE_READY_TIMEOUT_MS
+
+    func setPopoverOpen(_ open: Bool) {
+        isPopoverOpen = open
+    }
 
     var isPreviewMode: Bool { isPreview }
 
@@ -239,6 +258,9 @@ final class DaemonController: ObservableObject {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: DefaultsKey.autoStartDaemon) == nil {
             defaults.set(true, forKey: DefaultsKey.autoStartDaemon)
+        }
+        if defaults.object(forKey: DefaultsKey.autoHealEnabled) == nil {
+            defaults.set(true, forKey: DefaultsKey.autoHealEnabled)
         }
         if defaults.object(forKey: DefaultsKey.daemonPort) == nil {
             defaults.set(47_821, forKey: DefaultsKey.daemonPort)
@@ -251,6 +273,7 @@ final class DaemonController: ObservableObject {
         let storedInterval = defaults.double(forKey: DefaultsKey.pollIntervalSeconds)
 
         self.autoStartDaemon = defaults.bool(forKey: DefaultsKey.autoStartDaemon)
+        self.autoHealEnabled = defaults.bool(forKey: DefaultsKey.autoHealEnabled)
         self.daemonPort = (1024...65_535).contains(storedPort) ? storedPort : 47_821
         self.pollIntervalSeconds = storedInterval >= 1.0 ? min(storedInterval, 60.0) : 3.0
         self.themeID = ThemeID(rawValue: defaults.string(forKey: DefaultsKey.theme) ?? "") ?? .editorial
@@ -270,6 +293,7 @@ final class DaemonController: ObservableObject {
     private init(previewTheme: ThemeID, initialTab: PopoverTab = .activity) {
         self.isPreview = true
         self.autoStartDaemon = true
+        self.autoHealEnabled = true
         self.daemonPort = 47_821
         self.pollIntervalSeconds = 3.0
         self.themeID = previewTheme
@@ -640,6 +664,93 @@ final class DaemonController: ObservableObject {
         if outcome == .offline && autoStartDaemon {
             await startDaemon()
         }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            await self?.maybeRunScheduledSelfHeal()
+        }
+    }
+
+    private func maybeRunScheduledSelfHeal() async {
+        guard !isPreview, !isBusy, !isSelfHealing else { return }
+        let interval = selfHealStatus?.pendingSoak != nil
+            ? Self.selfHealSoakCheckInterval
+            : Self.selfHealCheckInterval
+        if let last = lastSelfHealCheckAt, Date().timeIntervalSince(last) < interval {
+            return
+        }
+        let idleNow = !isPopoverOpen && (health?.activeRequests ?? 0) == 0
+        await checkAndApplySelfHeal(allowApply: autoHealEnabled && idleNow, force: false)
+    }
+
+    func triggerSelfHealNow() {
+        guard !isPreview else { return }
+        Task { @MainActor [weak self] in
+            await self?.checkAndApplySelfHeal(allowApply: true, force: true)
+        }
+    }
+
+    func checkAndApplySelfHeal(allowApply: Bool, force: Bool) async {
+        guard !isPreview, !isSelfHealing else { return }
+        isSelfHealing = true
+        lastSelfHealCheckAt = Date()
+        defer { isSelfHealing = false }
+
+        let port = daemonPort
+        let checkArgs = ["service", "self-heal", "--check", "--remote", "--json"]
+        let checkRes = await Task.detached(priority: .utility) {
+            await Self.runFicheCommand(arguments: checkArgs, port: port, timeoutSeconds: 15)
+        }.value
+
+        guard let checkData = Self.extractJSONObjectData(from: checkRes.stdout),
+              let decoded = try? JSONDecoder().decode(SelfHealStatusResponse.self, from: checkData)
+        else {
+            if force {
+                let err = checkRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                actionError = err.isEmpty ? "Self-heal status check failed." : err
+            }
+            return
+        }
+        selfHealStatus = decoded
+        lastSelfHealSummary = "\(decoded.action): \(decoded.reason)"
+
+        let actionable = Set(["local_heal", "remote_upgrade", "soak_passed", "rollback_required"])
+        let shouldApply = allowApply && (actionable.contains(decoded.action) || (force && decoded.action == "quarantined"))
+        guard shouldApply else {
+            if force {
+                showTransientNotice(decoded.reason.isEmpty ? "Self-heal check: \(decoded.action)" : decoded.reason)
+            }
+            return
+        }
+
+        var applyArgs = ["service", "self-heal", "--apply", "--remote", "--json"]
+        if force {
+            applyArgs.append("--force")
+        }
+        let applyRes = await Task.detached(priority: .userInitiated) { [applyArgs] in
+            await Self.runFicheCommand(arguments: applyArgs, port: port, timeoutSeconds: 120)
+        }.value
+
+        if let applyData = Self.extractJSONObjectData(from: applyRes.stdout),
+           let applied = try? JSONDecoder().decode(SelfHealStatusResponse.self, from: applyData)
+        {
+            selfHealStatus = applied
+            lastSelfHealSummary = "\(applied.action): \(applied.reason)"
+            if applied.ok {
+                if applied.action == "healed" {
+                    showTransientNotice("Self-healed daemon to v\(applied.daemonVersion ?? applied.cliVersion)")
+                } else if applied.action == "soak_passed" {
+                    showTransientNotice("Verified v\(applied.targetVersion ?? applied.cliVersion) soak complete")
+                } else if force {
+                    showTransientNotice(applied.reason)
+                }
+            } else {
+                actionError = applied.reason.isEmpty ? "Self-heal \(applied.action) failed." : applied.reason
+            }
+        } else if force {
+            let err = applyRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            actionError = err.isEmpty ? "Self-heal apply failed (exit \(applyRes.exitCode))." : err
+        }
+        await pollOnce(forceRefresh: true)
     }
 
     @discardableResult
@@ -862,6 +973,9 @@ final class DaemonController: ObservableObject {
         }
         lastUpdatedAt = Date()
         daemonError = nil
+        Task { [weak self] in
+            await self?.maybeRunScheduledSelfHeal()
+        }
         return .reachable
     }
 
@@ -908,8 +1022,8 @@ final class DaemonController: ObservableObject {
             }
         }
 
-        // Wait up to 4 seconds for /api/health or /proxy-stats to accept connections
-        for _ in 0..<16 {
+        // Wait up to 25 seconds for /api/health or /proxy-stats to accept connections
+        for _ in 0..<Self.readinessPollIterations {
             try? await Task.sleep(for: .milliseconds(250))
             if await isDaemonReachable() {
                 await pollOnce(forceRefresh: true)
@@ -1062,7 +1176,7 @@ final class DaemonController: ObservableObject {
                 return
             }
             var observedPidChange = (oldPid == nil)
-            for _ in 0..<16 {
+            for _ in 0..<Self.readinessPollIterations {
                 try? await Task.sleep(for: .milliseconds(250))
                 let healthRes: HTTPResult<HealthResponse> = await getJSON(path: "/api/health")
                 switch healthRes {
@@ -2691,6 +2805,50 @@ final class DaemonController: ObservableObject {
             if buffer.count > maxBytes {
                 buffer = Data(buffer.suffix(maxBytes))
             }
+        }
+    }
+
+    func relaunchDesktopAppViaFiche(_ appName: String) {
+        guard !isPreview else { return }
+        guard !Self.hasControlChars(appName) else {
+            actionError = "Invalid desktop app name."
+            return
+        }
+        actionError = nil
+        let targetLower = appName.lowercased()
+        let discovered = discoveredDesktopApps.first(where: { $0.name == appName })
+        let knownPIDs = Set((discovered?.directPIDs ?? []) + (discovered?.attachedPIDs ?? []))
+        let matching = NSWorkspace.shared.runningApplications.filter { app in
+            if knownPIDs.contains(app.processIdentifier) { return true }
+            let bundleBase = app.bundleURL?.deletingPathExtension().lastPathComponent.lowercased()
+            let localized = app.localizedName?.lowercased()
+            return bundleBase == targetLower || localized == targetLower
+        }
+        if matching.isEmpty {
+            launchDesktopAppViaFiche(appName)
+            return
+        }
+
+        showTransientNotice("Quitting \(appName) before relaunching via Fiche…")
+        for app in matching {
+            _ = app.terminate()
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var exited = false
+            for _ in 0..<15 {
+                try? await Task.sleep(for: .milliseconds(200))
+                if matching.allSatisfy({ $0.isTerminated }) {
+                    exited = true
+                    break
+                }
+            }
+            if !exited {
+                self.actionError = "\(appName) did not quit in time. Finish closing it (⌘Q), then click Relaunch."
+                self.refreshAgentDiscovery()
+                return
+            }
+            self.launchDesktopAppViaFiche(appName)
         }
     }
 

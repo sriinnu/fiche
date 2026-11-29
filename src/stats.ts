@@ -67,9 +67,11 @@ export interface Summary {
    *  be doing its job. */
   systemShaHist: Map<string, number>;
   unknownTags: Map<string, number>;
-  /** Deterministic prefix-safe text-hygiene token/char savings. */
+  /** Deterministic prefix-safe text-hygiene token/char savings & hydration. */
   textHygieneSavedTokensTotal: number;
   textHygieneSavedCharsTotal: number;
+  hydrationTokensTotal: number;
+  baselineSources: Map<string, number>;
   /** Long-context pricing cliff avoidances. */
   cliffAvoidedEvents: number;
   cliffSavedUsdTotal: number;
@@ -105,6 +107,8 @@ export function newSummary(): Summary {
     unknownTags: new Map(),
     textHygieneSavedTokensTotal: 0,
     textHygieneSavedCharsTotal: 0,
+    hydrationTokensTotal: 0,
+    baselineSources: new Map(),
     cliffAvoidedEvents: 0,
     cliffSavedUsdTotal: 0,
   };
@@ -194,6 +198,12 @@ export function fold(s: Summary, ev: TrackEvent): Summary {
   }
   if (typeof ev.text_hygiene_saved_chars === 'number' && ev.text_hygiene_saved_chars > 0) {
     s.textHygieneSavedCharsTotal += ev.text_hygiene_saved_chars;
+  }
+  if (typeof ev.hydration_tokens === 'number' && ev.hydration_tokens > 0) {
+    s.hydrationTokensTotal += ev.hydration_tokens;
+  }
+  if (typeof ev.baseline_source === 'string' && ev.baseline_source.length > 0) {
+    s.baselineSources.set(ev.baseline_source, (s.baselineSources.get(ev.baseline_source) ?? 0) + 1);
   }
   if (typeof ev.cliff_avoided_at === 'number' && ev.cliff_avoided_at > 0) {
     s.cliffAvoidedEvents++;
@@ -481,6 +491,8 @@ export function summaryToJson(s: Summary): Record<string, unknown> {
     eventsWithUsage: s.eventsWithUsage,
     textHygieneSavedTokensTotal: s.textHygieneSavedTokensTotal,
     textHygieneSavedCharsTotal: s.textHygieneSavedCharsTotal,
+    hydrationTokensTotal: s.hydrationTokensTotal,
+    baselineSources: topN(s.baselineSources, (v) => v),
     cliffAvoidedEvents: s.cliffAvoidedEvents,
     cliffSavedUsdTotal: s.cliffSavedUsdTotal,
     durationP50: percentile(sortedDur, 50),

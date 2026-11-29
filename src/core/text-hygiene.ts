@@ -132,6 +132,14 @@ export interface WireHygieneStats {
   readonly tailHydrated?: boolean;
   readonly savedChars: number;
   readonly savedTokens: number;
+  /** Of `savedTokens`, the tokens estimated as chars/3.5 instead of exact o200k
+   *  BPE (blocks over 16k chars, long unbroken BPE runs, or a tokenizer error). */
+  readonly savedTokensCharEstimated?: number;
+  /** Tokens Stage-5 tail hydration APPENDED to the trailing live turn. These are
+   *  extra input Fiche sent, so savings must subtract them (see E6). */
+  readonly hydrationTokens?: number;
+  /** Of `hydrationTokens`, the tokens estimated as chars/3.5 instead of o200k. */
+  readonly hydrationCharEstimatedTokens?: number;
   readonly blocks: number;
   readonly stages: readonly string[];
   readonly cliffAvoided?: { at: number; multiplier: number; savedUsd: number };
@@ -230,9 +238,21 @@ export function isTextHygieneActive(opt?: boolean | TextHygieneMode): boolean {
   return getAllowedModelBases().length > 0;
 }
 
-function estimateTokensSaved(original: string, cleaned: string): number {
+/** A local token estimate plus which estimator produced it. */
+export interface SourcedTokenEstimate {
+  readonly tokens: number;
+  /** True when the count is chars/3.5, false when it is exact o200k BPE. */
+  readonly charEstimated: boolean;
+}
+
+/**
+ * Tokens removed by rewriting `original` to `cleaned`, with its provenance.
+ * Exact o200k BPE for blocks up to 16k chars without long unbroken BPE runs;
+ * chars/3.5 otherwise (pure-JS BPE is quadratic on those inputs).
+ */
+export function estimateTokensSavedSourced(original: string, cleaned: string): SourcedTokenEstimate {
   const charDelta = original.length - cleaned.length;
-  if (charDelta <= 0) return 0;
+  if (charDelta <= 0) return { tokens: 0, charEstimated: false };
   // Pure-JS BPE is quadratic on huge strings or long unbroken BPE chunks.
   if (
     original.length <= TOKEN_EXACT_LIMIT_CHARS &&
@@ -242,10 +262,54 @@ function estimateTokensSaved(original: string, cleaned: string): number {
     const before = gptTokenCount(original);
     const after = gptTokenCount(cleaned);
     if (before > 0 && after >= 0) {
-      return Math.max(0, before - after);
+      return { tokens: Math.max(0, before - after), charEstimated: false };
     }
   }
-  return Math.max(1, Math.round(charDelta / 3.5));
+  return { tokens: Math.max(1, Math.round(charDelta / 3.5)), charEstimated: true };
+}
+
+function estimateTokensSaved(original: string, cleaned: string): number {
+  return estimateTokensSavedSourced(original, cleaned).tokens;
+}
+
+/** Token count of text Fiche ADDS to a request (same estimator rules as above). */
+export function estimateAddedTextTokensSourced(text: string): SourcedTokenEstimate {
+  if (!text) return { tokens: 0, charEstimated: false };
+  if (text.length <= TOKEN_EXACT_LIMIT_CHARS && !hasLongUnbrokenBpeChunk(text)) {
+    const n = gptTokenCount(text);
+    if (n > 0) return { tokens: n, charEstimated: false };
+  }
+  return { tokens: Math.max(1, Math.ceil(text.length / 3.5)), charEstimated: true };
+}
+
+/** TransformInfo fields fed by one WireHygieneStats pass. Structural so this
+ *  module does not import transform.ts. */
+export interface HygieneProvenanceSink {
+  textHygieneCharEstimatedTokens?: number;
+  hydrationTokens?: number;
+  hydrationCharEstimatedTokens?: number;
+}
+
+/**
+ * Copy (`'set'`) or accumulate (`'add'`) the estimator split and the tail
+ * hydration size of a hygiene pass onto TransformInfo. Mirrors how each call
+ * site already treats `textHygieneSavedTokens` for the same pass.
+ */
+export function foldHygieneProvenance(
+  info: HygieneProvenanceSink,
+  stats: WireHygieneStats,
+  mode: 'set' | 'add',
+): void {
+  const charEst = stats.savedTokensCharEstimated ?? 0;
+  const hyd = stats.hydrationTokens ?? 0;
+  const hydChar = stats.hydrationCharEstimatedTokens ?? 0;
+  const base = (v: number | undefined): number => (mode === 'add' ? (v ?? 0) : 0);
+  const nextChar = base(info.textHygieneCharEstimatedTokens) + charEst;
+  const nextHyd = base(info.hydrationTokens) + hyd;
+  const nextHydChar = base(info.hydrationCharEstimatedTokens) + hydChar;
+  info.textHygieneCharEstimatedTokens = nextChar > 0 ? nextChar : undefined;
+  info.hydrationTokens = nextHyd > 0 ? nextHyd : undefined;
+  info.hydrationCharEstimatedTokens = nextHydChar > 0 ? nextHydChar : undefined;
 }
 
 function isAsciiWs(c: number): boolean {
@@ -1519,6 +1583,8 @@ function stage2RewritePaybackBlocked(
   const rawTok = Math.max(actualSavedTok + 1, Math.ceil(orig.length / 3.5));
   const keptTok = Math.max(1, rawTok - actualSavedTok);
   const rates = resolvePriceRates(opts?.model, { promptTokens: 0, ttlSec: coveringTtlSec });
+  // Unpriced model: no ratios to show the rewrite of a cached slot pays back.
+  if (!rates) return true;
   const savedPerRead = actualSavedTok * rates.read;
   if (!(savedPerRead > 0)) return true;
   const transitionCost =
@@ -1566,6 +1632,7 @@ function runWireTextEngine(args: {
     : rawToolSlots;
   let staticSavedChars = 0;
   let staticSavedTokens = 0;
+  let staticCharEstimatedTokens = 0;
   let staticBlocks = 0;
   const stages = new Set<string>();
   let cliffAvoided: { at: number; multiplier: number; savedUsd: number } | undefined;
@@ -1599,6 +1666,7 @@ function runWireTextEngine(args: {
           sSlot.set(linked.text);
           staticSavedChars += linked.savedChars;
           staticSavedTokens += linked.savedTokens;
+          if (linked.savedTokensCharEstimated) staticCharEstimatedTokens += linked.savedTokens;
           staticBlocks += 1;
           stages.add('skill_linker');
         }
@@ -1610,6 +1678,7 @@ function runWireTextEngine(args: {
       if (schemaRes.changed) {
         staticSavedChars += schemaRes.savedChars;
         staticSavedTokens += schemaRes.savedTokens;
+        if (schemaRes.savedTokensCharEstimated) staticCharEstimatedTokens += schemaRes.savedTokens;
         staticBlocks += 1;
         stages.add('tscg');
         if (schemaRes.schemaDagFactored) stages.add('schema_dag');
@@ -1621,6 +1690,7 @@ function runWireTextEngine(args: {
           sSlot.set(staticRes.text);
           staticSavedChars += staticRes.savedChars;
           staticSavedTokens += staticRes.savedTokens;
+          if (staticRes.savedTokensCharEstimated) staticCharEstimatedTokens += staticRes.savedTokens;
           staticBlocks += 1;
           stages.add('tscg');
         }
@@ -1900,7 +1970,14 @@ function runWireTextEngine(args: {
       if (mmuStore) {
         const pgMatch = seal.text.match(/\[fiche vm-page (pg_[0-9a-f]+)/);
         if (pgMatch && !mmuStore.getPage(pgMatch[1]!, sealSessionKey)) {
-          continue;
+          // Evicted from LRU while the raw text is still present in this turn:
+          // re-populate the page in MMU rather than breaking the sealed wire prefix.
+          mmuStore.storePage({
+            sessionKey: sealSessionKey,
+            refId: toolSlots[i]!.refId,
+            toolName: toolSlots[i]!.toolName,
+            rawText: preCompactTexts[i]!,
+          });
         }
       }
       const before = toolSlots[i]!.getText();
@@ -2080,6 +2157,7 @@ function runWireTextEngine(args: {
 
   let savedChars = staticSavedChars;
   let savedTokens = staticSavedTokens;
+  let savedTokensCharEstimated = staticCharEstimatedTokens;
   let blocks = staticBlocks;
   let changed = staticBlocks > 0;
 
@@ -2089,7 +2167,9 @@ function runWireTextEngine(args: {
     if (final !== orig && final.length < orig.length) {
       changed = true;
       savedChars += orig.length - final.length;
-      savedTokens += estimateTokensSaved(orig, final);
+      const est = estimateTokensSavedSourced(orig, final);
+      savedTokens += est.tokens;
+      if (est.charEstimated) savedTokensCharEstimated += est.tokens;
       blocks += 1;
       for (const s of slotStages[i]!) stages.add(s);
     } else if (final !== orig) {
@@ -2106,7 +2186,9 @@ function runWireTextEngine(args: {
     if (final !== orig && final.length < orig.length) {
       changed = true;
       savedChars += orig.length - final.length;
-      savedTokens += estimateTokensSaved(orig, final);
+      const est = estimateTokensSavedSourced(orig, final);
+      savedTokens += est.tokens;
+      if (est.charEstimated) savedTokensCharEstimated += est.tokens;
       blocks += 1;
       for (const s of userSlotStages[i]!) stages.add(s);
     } else if (final !== orig) {
@@ -2116,6 +2198,7 @@ function runWireTextEngine(args: {
 
   // Stage 5: Speculative Live-Tail Hydration (read-only over prefix; appends ONLY to trailing live turn).
   let tailHydrated = false;
+  let hydration: SourcedTokenEstimate = { tokens: 0, charEstimated: false };
   if (
     mmuStore &&
     effectiveOpts?.appendTailHydration &&
@@ -2146,6 +2229,10 @@ function runWireTextEngine(args: {
       effectiveOpts.appendTailHydration(hyd.text);
       stages.add('mmu_hydrate');
       tailHydrated = true;
+      // The appended block is new input on this request. Record its size so
+      // savings can charge it instead of hiding it inside input_tokens.
+      // (The callback may add a "\n\n" separator: under one token, ignored.)
+      hydration = estimateAddedTextTokensSourced(hyd.text);
     }
   }
 
@@ -2155,6 +2242,13 @@ function runWireTextEngine(args: {
     ...(tailHydrated ? { tailHydrated: true } : {}),
     savedChars,
     savedTokens,
+    ...(savedTokensCharEstimated > 0 ? { savedTokensCharEstimated } : {}),
+    ...(hydration.tokens > 0
+      ? {
+          hydrationTokens: hydration.tokens,
+          ...(hydration.charEstimated ? { hydrationCharEstimatedTokens: hydration.tokens } : {}),
+        }
+      : {}),
     blocks,
     stages: [...stages],
     ...(cliffAvoided ? { cliffAvoided } : {}),

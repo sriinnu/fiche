@@ -1612,13 +1612,13 @@ struct PopoverView: View {
 
                             if app.attachmentState == .runningDirect || app.attachmentState == .launchedWithoutProxyFlag {
                                 Button("Relaunch") {
-                                    controller.launchDesktopAppViaFiche(app.name)
+                                    controller.relaunchDesktopAppViaFiche(app.name)
                                 }
                                 .buttonStyle(.bordered)
                                 .tint(theme.warn)
                                 .controlSize(.small)
                                 .disabled(!isOnline || controller.isBusy)
-                                .help("Quit \(app.displayName) (⌘Q) first so Fiche can attach, then relaunch")
+                                .help("Quit \(app.displayName) cleanly and relaunch attached through Fiche")
                             } else if app.attachmentState == .attached {
                                 Button("Open") {
                                     controller.launchDesktopAppViaFiche(app.name)
@@ -2742,6 +2742,45 @@ struct PopoverView: View {
                     .toggleStyle(FicheSwitchToggleStyle())
                     .accessibilityLabel("Start at login")
                     .disabled(controller.isBusy)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+
+                Hairline(inset: 14)
+
+                // Self-healing & automatic idle upgrades
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-heal & upgrade when idle")
+                            .font(.subheadline)
+                            .foregroundStyle(theme.primaryText)
+                        if let sh = controller.selfHealStatus {
+                            let verLabel = sh.daemonVersion.map { "daemon v\($0) · cli v\(sh.cliVersion)" } ?? "cli v\(sh.cliVersion)"
+                            let qLabel = sh.quarantinedVersions.isEmpty ? "" : " · quarantined \(sh.quarantinedVersions.joined(separator: ","))"
+                            Text("\(sh.installOrigin) · \(verLabel)\(qLabel)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(theme.secondaryText)
+                                .lineLimit(2)
+                        } else {
+                            Text("Shadow-verified pre-flight + 60s soak rollback")
+                                .font(.caption2)
+                                .foregroundStyle(theme.secondaryText)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Button(controller.isSelfHealing ? "Checking…" : "Heal Now") {
+                        controller.triggerSelfHealNow()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.isBusy || controller.isSelfHealing)
+                    Toggle(
+                        "Auto-heal & upgrade when idle",
+                        isOn: $controller.autoHealEnabled
+                    )
+                    .labelsHidden()
+                    .toggleStyle(FicheSwitchToggleStyle())
+                    .accessibilityLabel("Auto-heal and upgrade when idle")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)

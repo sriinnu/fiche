@@ -3,9 +3,15 @@
  *
  * Strong readers (measured on dense or 14px pages, see FINDINGS.md): Gemini,
  * Fable 5 including 5.1/5.2 at the spaced profile, and Sol 5.6 / 6.1 on the
- * native 14px profile. Everyone else (Claude 5.5, Grok, unmeasured ids) gets
- * its request as plain text. Images of glyphs a model cannot read are not a
- * saving.
+ * native 14px profile, plus any id with a passing calibration profile.
+ * Everyone else (Claude 5.5, Grok, unmeasured ids such as claude-sonnet-5,
+ * gpt-6.1-terra) gets its request as plain text, even when a chip or
+ * FICHE_MODELS opts it in: opting in enables hygiene, not imaging.
+ * Images of glyphs a model cannot read are not a saving.
+ *
+ * {@link readerDecision} is the one source of truth: readerTier(),
+ * prefersText(), shouldImageModel() / imagingDecision() and the dashboard all
+ * read it, so the tier shown can never disagree with what the proxy sends.
  *
  * `FICHE_FORCE_IMAGES=1` (or `INKLING_FORCE_IMAGES=1`) overrides the tier. It does not override the Codex
  * breakpoint ban.
@@ -14,6 +20,7 @@
 import { readBrandEnv } from './env.js';
 import { getCalibratedProfileMatch } from './calibration.js';
 import { hasGeminiMeasuredProfile } from './gemini-model-profiles.js';
+import { imagingRejection } from './imaging-health.js';
 
 export type ReaderTier = 'image' | 'text';
 
@@ -21,6 +28,8 @@ const GEMINI_READER_RE = /(?:^|\/)gemini(?:-|$|\[)/;
 const IMAGE_READER = [
   GEMINI_READER_RE,
   /claude-fable-5/,
+  /claude-opus-4[.-](?:[7-9]|\d{2,})(?:[-@.:]|$)/,
+  /claude-opus-5(?:[-@.:]|$)/,
   /(?:^|\/)gpt-(?:5\.6|(?:[6-9]|\d{2,})(?:\.\d+)?)-sol(?:-|$|\[)/,
 ];
 
@@ -36,8 +45,9 @@ function modelIds(model: string | null | undefined): string[] {
   return slash >= 0 ? [raw, raw.slice(slash + 1)] : [raw];
 }
 
-/** Weak or unmeasured readers stay text even when a chip or INKLING_MODELS
- *  lists them. Other opt-in readers (Opus 5, Sol) still image once named. */
+/** Weak readers and text-routed families stay text even when a chip or
+ *  FICHE_MODELS lists them. Unmeasured ids not listed here are text as well
+ *  (readerCapability's final branch); this list only names known families. */
 const TEXT_ONLY = [
   // Dash, dot or Vertex `@version` spellings: claude-opus-5-5, claude-opus-5.5,
   // claude-opus-5-5@20261001.
@@ -78,44 +88,115 @@ const TEXT_ONLY = [
   /(?:^|[/._-])step-\d/i,
 ];
 
-export function prefersText(model: string | null | undefined, forceImages?: boolean): boolean {
-  if (forceImages === true || (forceImages === undefined && forceImagesEnabled())) return false;
-  const calMatch = getCalibratedProfileMatch(model);
-  if (calMatch?.exact) {
-    return !(calMatch.profile.scores.passed && calMatch.profile.band !== 'text-only');
-  }
-  const ids = modelIds(model);
-  if (ids.some((id) => TEXT_ONLY.some((re) => re.test(id)))) return true;
-  if (calMatch) {
-    return !(calMatch.profile.scores.passed && calMatch.profile.band !== 'text-only');
-  }
-  return false;
+/** Why a request is (not) imaged. One value per decision path below. */
+export type ImagingDecisionReason =
+  /** FICHE_FORCE_IMAGES lifted the reader veto. */
+  | 'force_images'
+  /** A passing calibration profile for this id. */
+  | 'calibrated_reader'
+  /** A calibration profile that failed or bands the id text-only. */
+  | 'calibrated_text_only'
+  /** Measured strong reader (IMAGE_READER, measured Gemini profile). */
+  | 'measured_reader'
+  /** Measured weak reader or text-routed family (TEXT_ONLY). */
+  | 'text_only_reader'
+  /** No measurement and no calibration: text until measured. */
+  | 'unmeasured_reader'
+  /** Reader is capable, but the upstream refuses its imaged requests
+   *  (imaging-health.ts); text until the hold ends. */
+  | 'upstream_rejected'
+  /** The model is not in the imaging scope (FICHE_MODELS / chips). */
+  | 'not_in_scope'
+  /** No model id to decide on. */
+  | 'no_model';
+
+export interface ReaderDecision {
+  readonly tier: ReaderTier;
+  readonly reason: ImagingDecisionReason;
+  /** Human-readable detail, e.g. the upstream-rejection reason. */
+  readonly detail?: string;
 }
 
-export function readerTier(model: string | null | undefined, forceImages?: boolean): ReaderTier {
-  if (forceImages === true || (forceImages === undefined && forceImagesEnabled())) return 'image';
+export interface ImagingDecision extends ReaderDecision {
+  /** True when this request may be imaged: in scope AND tier === 'image'. */
+  readonly image: boolean;
+}
+
+function calibratedDecision(passed: boolean): ReaderDecision {
+  return passed
+    ? { tier: 'image', reason: 'calibrated_reader' }
+    : { tier: 'text', reason: 'calibrated_text_only' };
+}
+
+/** What the reader can read, ignoring scope and upstream health. Only a
+ *  measured or calibrated reader, or FICHE_FORCE_IMAGES, is 'image'. */
+function readerCapability(model: string | null | undefined, forceImages?: boolean): ReaderDecision {
+  if (forceImages === true || (forceImages === undefined && forceImagesEnabled())) {
+    return { tier: 'image', reason: 'force_images' };
+  }
   const calMatch = getCalibratedProfileMatch(model);
-  if (calMatch?.exact) {
-    return calMatch.profile.scores.passed && calMatch.profile.band !== 'text-only' ? 'image' : 'text';
-  }
+  const calPassed = (m: NonNullable<typeof calMatch>): boolean =>
+    m.profile.scores.passed && m.profile.band !== 'text-only';
+  if (calMatch?.exact) return calibratedDecision(calPassed(calMatch));
   const ids = modelIds(model);
-  if (ids.length === 0) return 'text';
-  if (ids.some((id) => TEXT_ONLY.some((re) => re.test(id)))) return 'text';
-  if (calMatch) {
-    return calMatch.profile.scores.passed && calMatch.profile.band !== 'text-only' ? 'image' : 'text';
-  }
+  if (ids.length === 0) return { tier: 'text', reason: 'no_model' };
+  if (ids.some((id) => TEXT_ONLY.some((re) => re.test(id)))) return { tier: 'text', reason: 'text_only_reader' };
+  if (calMatch) return calibratedDecision(calPassed(calMatch));
   if (ids.some((id) => GEMINI_READER_RE.test(id))) {
-    return hasGeminiMeasuredProfile(model) ? 'image' : 'text';
+    return hasGeminiMeasuredProfile(model)
+      ? { tier: 'image', reason: 'measured_reader' }
+      : { tier: 'text', reason: 'unmeasured_reader' };
   }
-  return ids.some((id) => IMAGE_READER.some((re) => re.test(id))) ? 'image' : 'text';
+  return ids.some((id) => IMAGE_READER.some((re) => re.test(id)))
+    ? { tier: 'image', reason: 'measured_reader' }
+    : { tier: 'text', reason: 'unmeasured_reader' };
 }
 
 /**
- * Imaging requires the model allowlist (`INKLING_MODELS` / default scope) AND
- * a reader that is not text-only. `INKLING_FORCE_IMAGES` lifts the text-only
- * veto. It does not add a model to the allowlist: Grok, Sonnet 5.5, and Haiku
- * stay text until they are also named in `INKLING_MODELS`.
+ * The effective reader tier and why: the reader's capability, switched to
+ * text while the upstream is refusing this model's imaged requests. An
+ * upstream rejection outranks FICHE_FORCE_IMAGES — forcing an image the
+ * upstream refuses only loses the turn — and is visible on /proxy-stats.
  */
+export function readerDecision(model: string | null | undefined, forceImages?: boolean): ReaderDecision {
+  const cap = readerCapability(model, forceImages);
+  if (cap.tier !== 'image') return cap;
+  const rejection = imagingRejection(model);
+  if (rejection) {
+    return { tier: 'text', reason: 'upstream_rejected', detail: rejection.reason ?? undefined };
+  }
+  return cap;
+}
+
+/** Effective reader tier. The dashboard shows this; imaging follows it. */
+export function readerTier(model: string | null | undefined, forceImages?: boolean): ReaderTier {
+  return readerDecision(model, forceImages).tier;
+}
+
+/** True when the effective tier is text. Same decision as {@link readerTier}. */
+export function prefersText(model: string | null | undefined, forceImages?: boolean): boolean {
+  return readerTier(model, forceImages) === 'text';
+}
+
+/**
+ * The single "will this request be imaged" decision. Imaging requires the
+ * model allowlist (`FICHE_MODELS` / default scope / chips) AND an effective
+ * reader tier of 'image'. Opting a model in enables hygiene for it; it images
+ * only when the reader is measured or calibrated, or FICHE_FORCE_IMAGES is set.
+ * FICHE_FORCE_IMAGES lifts the reader veto but does not add a model to the
+ * allowlist.
+ */
+export function imagingDecision(
+  model: string | null | undefined,
+  allowed: boolean,
+  forceImages?: boolean,
+): ImagingDecision {
+  const r = readerDecision(model, forceImages);
+  if (!allowed) return { ...r, image: false, reason: 'not_in_scope' };
+  return { ...r, image: r.tier === 'image' };
+}
+
+/** Boolean form of {@link imagingDecision}. */
 export function shouldImageModel(model: string | null | undefined, allowed: boolean, forceImages?: boolean): boolean {
-  return allowed && !prefersText(model, forceImages);
+  return imagingDecision(model, allowed, forceImages).image;
 }

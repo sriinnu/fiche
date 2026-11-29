@@ -35,7 +35,9 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import type { ProxyEvent } from './core/proxy.js';
 import type { TrackEvent } from './core/tracker.js';
-import { anthropicReadRate, anthropicWriteRate5m, estimateBillUsd, inputUsdPerMtok, priceMode, PRICE_SNAPSHOT, resolvePriceRates } from './core/pricing.js';
+import { anthropicReadRate, anthropicWriteRate5m, estimateBillUsd, inputUsdPerMtok, isPricedModel, priceMode, priceSourceFor, PRICE_SNAPSHOT, resolvePricing, type PriceSource } from './core/pricing.js';
+import { imagingHealthIssues } from './core/imaging-health.js';
+import type { BaselineSource } from './core/transform.js';
 import { readTurnReport } from './turn-report.js';
 import {
   computeActualInputEffWithCacheTier,
@@ -51,7 +53,6 @@ import {
   computeOpenAISessionBaselineInputEff,
   deriveOpenAIBaselineWarmth,
   OPENAI_CACHE_TTL_SEC,
-  openAIOutputRate,
   type OpenAIWarmthPrev,
 } from './core/openai-savings.js';
 import { renderCacheMaxBytes, renderCacheStats } from './core/render.js';
@@ -142,6 +143,7 @@ interface DailyBucket {
   imaged: number;
   textCompressed: number;
   textHygieneSavedTokens: number;
+  hydrationTokens: number;
   baselineInputWeighted: number;
   actualInputWeighted: number;
   rawSavedTokens: number;
@@ -158,6 +160,7 @@ function emptyDailyBucket(): DailyBucket {
     imaged: 0,
     textCompressed: 0,
     textHygieneSavedTokens: 0,
+    hydrationTokens: 0,
     baselineInputWeighted: 0,
     actualInputWeighted: 0,
     rawSavedTokens: 0,
@@ -401,9 +404,10 @@ interface Totals {
   /** Kosha mode: exact per-row USD across compressed vs passthrough paths. */
   compressedActualUsdKosha: number;
   passthroughActualUsdKosha: number;
-  /** Prefix-safe text-hygiene token/char savings and cliff avoidance metrics. */
+  /** Prefix-safe text-hygiene token/char savings, tail hydration, and cliff avoidance metrics. */
   textHygieneSavedTokens: number;
   textHygieneSavedChars: number;
+  hydrationTokens: number;
   cliffAvoidedEvents: number;
   cliffSavedUsd: number;
   startedAt: number;
@@ -444,6 +448,7 @@ function emptyTotals(startedAt = Date.now() / 1000): Totals {
     passthroughActualUsdKosha: 0,
     textHygieneSavedTokens: 0,
     textHygieneSavedChars: 0,
+    hydrationTokens: 0,
     cliffAvoidedEvents: 0,
     cliffSavedUsd: 0,
     startedAt,
@@ -530,11 +535,15 @@ function googleEff(args: {
   baselineImagedTokens: number;
   nativeInjectedTokens: number;
   textHygieneSavedTokens?: number;
+  hydrationTokens?: number;
   warmth?: { warm: boolean; selfBusted: boolean; prevPrefixTokens: number };
 }): {
   haveUsage: boolean;
   haveBaseline: boolean;
   creditSaving: boolean;
+  creditRawSaving: boolean;
+  priced: boolean;
+  priceSource: PriceSource;
   actualInputEff: number;
   baselineInputEff: number;
   outputEquiv: number;
@@ -547,16 +556,36 @@ function googleEff(args: {
     ? args.baselineTokens
     : 0;
   const hygieneTok = Math.max(0, args.textHygieneSavedTokens ?? 0);
+  const hydTok = Math.max(0, args.hydrationTokens ?? 0);
   const estimatedBaseline = compressed
-    && ((args.imageTokens > 0 && args.baselineImagedTokens > 0) || hygieneTok > 0)
-    ? Math.max(0, inp - args.imageTokens - args.nativeInjectedTokens + args.baselineImagedTokens + hygieneTok)
+    && ((args.imageTokens > 0 && args.baselineImagedTokens > 0) || hygieneTok > 0 || hydTok > 0)
+    ? Math.max(0, inp - args.imageTokens - args.nativeInjectedTokens - hydTok + args.baselineImagedTokens + hygieneTok)
     : 0;
   const baseline = measuredBaseline || estimatedBaseline;
   const haveBaseline = baseline > 0;
-  const creditSaving = haveBaseline && haveUsage && compressed;
+  const creditRawSaving = haveBaseline && haveUsage && compressed;
   const cached = Math.min(inp, Math.max(0, args.cachedTokens ?? 0));
+  const pricing = resolvePricing(args.model, { promptTokens: inp });
+  if (!pricing.priced) {
+    // Unpriced models (e.g. gemini-4-neon-high) keep raw token counts but receive
+    // zero weighted-token or USD savings credit (E2).
+    return {
+      haveUsage,
+      haveBaseline,
+      creditSaving: false,
+      creditRawSaving,
+      priced: false,
+      priceSource: pricing.source,
+      actualInputEff: 0,
+      baselineInputEff: 0,
+      outputEquiv: 0,
+      rawBaseline: creditRawSaving ? baseline : inp,
+      warmForRow: cached > 0 || Boolean(args.warmth?.warm),
+    };
+  }
+  const creditSaving = creditRawSaving;
   if (priceMode() === 'kosha') {
-    const rates = resolvePriceRates(args.model, { promptTokens: inp });
+    const rates = pricing.rates;
     const actualInputEff = haveUsage ? (inp - cached) + cached * rates.read : 0;
     let baselineInputEff = actualInputEff;
     if (creditSaving) {
@@ -573,16 +602,19 @@ function googleEff(args: {
       haveUsage,
       haveBaseline,
       creditSaving,
+      creditRawSaving,
+      priced: true,
+      priceSource: pricing.source,
       actualInputEff,
       baselineInputEff,
       outputEquiv,
-      rawBaseline: creditSaving ? baseline : inp,
+      rawBaseline: creditRawSaving ? baseline : inp,
       warmForRow: cached > 0 || Boolean(args.warmth?.warm),
     };
   }
   let baselineInputEff = creditSaving ? baseline : inp;
   if (creditSaving && args.warmth?.selfBusted) {
-    const rates = resolvePriceRates(args.model, { promptTokens: inp });
+    const rates = pricing.rates;
     const reused = Math.min(baseline, args.warmth.prevPrefixTokens);
     baselineInputEff = reused * rates.read + (baseline - reused) * 1.0;
   }
@@ -590,10 +622,13 @@ function googleEff(args: {
     haveUsage,
     haveBaseline,
     creditSaving,
+    creditRawSaving,
+    priced: true,
+    priceSource: pricing.source,
     actualInputEff: inp,
     baselineInputEff,
     outputEquiv: out,
-    rawBaseline: creditSaving ? baseline : inp,
+    rawBaseline: creditRawSaving ? baseline : inp,
     warmForRow: cached > 0 || Boolean(args.warmth?.warm),
   };
 }
@@ -608,12 +643,16 @@ function gptEff(args: {
   baselineImagedTokens: number;
   nativeInjectedTokens: number;
   textHygieneSavedTokens?: number;
+  hydrationTokens?: number;
   warmth?: { warm: boolean; selfBusted: boolean; prevPrefixTokens: number };
   compressed: boolean;
 }): {
   haveUsage: boolean;
   haveBaseline: boolean;
   creditSaving: boolean;
+  creditRawSaving: boolean;
+  priced: boolean;
+  priceSource: PriceSource;
   actualInputEff: number;
   baselineInputEff: number;
   outputEquiv: number;
@@ -623,13 +662,35 @@ function gptEff(args: {
   const { model, inputTokens: inp, outputTokens: out, cachedTokens: cached } = args;
   const { imageTokens, baselineImagedTokens, nativeInjectedTokens, compressed } = args;
   const hygieneTok = Math.max(0, args.textHygieneSavedTokens ?? 0);
+  const hydTok = Math.max(0, args.hydrationTokens ?? 0);
   const haveUsage = inp > 0 || out > 0;
   // The transform measured what the imaged content would have cost as o200k
   // text (or deterministic text hygiene saved tokens); without it there is no
   // counterfactual to credit.
-  const haveBaseline = baselineImagedTokens > 0 || hygieneTok > 0;
+  const haveBaseline = baselineImagedTokens > 0 || hygieneTok > 0 || hydTok > 0;
+  const creditRawSaving = haveBaseline && haveUsage && compressed;
+  const rawActual = inp;
+  const rawBaseline = computeOpenAIBaselineRawTokens(
+    inp, imageTokens, baselineImagedTokens, nativeInjectedTokens, hygieneTok, hydTok,
+  );
+  const pricing = resolvePricing(model, { promptTokens: inp });
+  if (!pricing.priced) {
+    return {
+      haveUsage,
+      haveBaseline,
+      creditSaving: false,
+      creditRawSaving,
+      priced: false,
+      priceSource: pricing.source,
+      actualInputEff: 0,
+      baselineInputEff: 0,
+      outputEquiv: 0,
+      rawActual,
+      rawBaseline,
+    };
+  }
   const actualInputEff = haveUsage ? computeOpenAIActualInputEff(inp, cached, model, args.cacheWriteTokens) : 0;
-  const creditSaving = haveBaseline && haveUsage && compressed;
+  const creditSaving = creditRawSaving;
   const baselineInputEff = creditSaving
     ? computeOpenAISessionBaselineInputEff({
         inputTokens: inp,
@@ -638,22 +699,20 @@ function gptEff(args: {
         baselineImagedTokens,
         nativeInjectedTokens,
         textHygieneSavedTokens: hygieneTok,
+        hydrationTokens: hydTok,
         cacheWriteTokens: args.cacheWriteTokens,
         model,
         warmth: args.warmth,
       })
     : actualInputEff;
-  const outputEquiv = haveUsage ? out * openAIOutputRate(model) : 0;
-  // Raw, rate-free token counts for the session's compression ratio and the
-  // Details panel: actual = what we sent; baseline = the text-only equivalent.
-  const rawActual = inp;
-  const rawBaseline = computeOpenAIBaselineRawTokens(
-    inp, imageTokens, baselineImagedTokens, nativeInjectedTokens, hygieneTok,
-  );
+  const outputEquiv = haveUsage ? out * pricing.rates.output : 0;
   return {
     haveUsage,
     haveBaseline,
     creditSaving,
+    creditRawSaving,
+    priced: true,
+    priceSource: pricing.source,
     actualInputEff,
     baselineInputEff,
     outputEquiv,
@@ -725,6 +784,7 @@ export class DashboardState {
    *  Capped to MAX_DAILY_BUCKETS days in memory. */
   private readonly dailyByDateModel = new Map<string, Map<string, DailyBucket>>();
   private readonly dailyOtherSupported = new Map<string, boolean>();
+  private readonly baselineSources = new Map<string, number>();
   private apiStatsCache: { sig: string; body: Record<string, unknown> } | null = null;
   private apiStatsInFlight: { sig: string; promise: Promise<Record<string, unknown> | null> } | null = null;
   private apiSessionsCache: { sig: string; result: AggregateResult } | null = null;
@@ -923,6 +983,8 @@ export class DashboardState {
     textOnlyCompressed: boolean;
     haveUsage: boolean;
     creditSaving: boolean;
+    creditRawSaving: boolean;
+    priced: boolean;
     dollarEligible: boolean;
     actualInputEff: number;
     baselineInputEff: number;
@@ -940,6 +1002,8 @@ export class DashboardState {
     sid: string | undefined;
     hygieneTok: number;
     hygieneChars: number;
+    hydrationTok: number;
+    baselineSource?: BaselineSource;
     cliffAvoided: boolean;
     cliffUsd: number;
     measurement?: {
@@ -957,6 +1021,8 @@ export class DashboardState {
       textOnlyCompressed,
       haveUsage,
       creditSaving,
+      creditRawSaving,
+      priced,
       dollarEligible,
       actualInputEff,
       baselineInputEff,
@@ -974,6 +1040,8 @@ export class DashboardState {
       sid,
       hygieneTok,
       hygieneChars,
+      hydrationTok,
+      baselineSource,
       cliffAvoided,
       cliffUsd,
       measurement,
@@ -1001,23 +1069,33 @@ export class DashboardState {
       daily.textHygieneSavedTokens += hygieneTok;
     }
     if (hygieneChars > 0) totals.textHygieneSavedChars += hygieneChars;
+    if (hydrationTok > 0) {
+      totals.hydrationTokens += hydrationTok;
+      daily.hydrationTokens += hydrationTok;
+    }
+    if (baselineSource) {
+      this.baselineSources.set(baselineSource, (this.baselineSources.get(baselineSource) ?? 0) + 1);
+    }
     if (cliffAvoided) {
       totals.cliffAvoidedEvents += 1;
       totals.cliffSavedUsd += cliffUsd;
       daily.cliffSavedUsd += cliffUsd;
     }
 
-    const rawSaved = creditSaving && rawBaseline > 0 ? rawBaseline - rawActual : 0;
+    const rawSaved = creditRawSaving && rawBaseline > 0 ? rawBaseline - rawActual : 0;
+    if (rawSaved !== 0) {
+      totals.rawSavedTokens += rawSaved;
+      daily.rawSavedTokens += rawSaved;
+    }
 
-    if (creditSaving) {
+    let recordedUsdDisposition = false;
+    if (creditSaving && priced) {
       totals.baselineInputWeighted += baselineInputEff;
       totals.actualInputWeighted += actualInputEff;
       totals.outputWeighted += outputEquiv;
-      totals.rawSavedTokens += rawSaved;
 
       daily.baselineInputWeighted += baselineInputEff;
       daily.actualInputWeighted += actualInputEff;
-      daily.rawSavedTokens += rawSaved;
 
       if (dollarEligible) {
         totals.pricedBaselineInputWeighted += baselineInputEff;
@@ -1039,10 +1117,15 @@ export class DashboardState {
         } else {
           totals.usdUnpricedRequests += 1;
         }
+        recordedUsdDisposition = true;
       }
     }
 
-    if (haveUsage && dollarEligible) {
+    if (haveUsage && !priced && !recordedUsdDisposition) {
+      totals.usdUnpricedRequests += 1;
+    }
+
+    if (haveUsage && dollarEligible && priced) {
       totals.allBaselineEquivalentWeighted += baselineInputEff;
       totals.allActualInputWeighted += actualInputEff;
       totals.allOutputWeighted += outputEquiv;
@@ -1194,6 +1277,8 @@ export class DashboardState {
     let haveUsage: boolean;
     let haveBaseline: boolean;
     let creditSaving: boolean;
+    let creditRawSaving: boolean;
+    let priced: boolean;
     let actualInputEff: number;
     let baselineInputEff: number;
     let outputEquiv: number;
@@ -1203,6 +1288,7 @@ export class DashboardState {
     let cacheReadForRow: number; // tokens to surface in the "Cache hits" column
     let warmForRow: boolean; // did the TEXT baseline read warm? Server-observed:
     // Anthropic cr>0 or GPT cached_tokens>0. Drives Context Map narration.
+    const hydrationTok = Math.max(0, info?.hydrationTokens ?? 0);
 
     if (google) {
       const sidGoogle = info?.firstUserSha8;
@@ -1221,6 +1307,7 @@ export class DashboardState {
         ev.model,
         DashboardState.CACHE_TTL_SEC,
         pxShaGoogle,
+        info?.prefixAttribution,
       );
       const e = googleEff({
         model: ev.model,
@@ -1234,6 +1321,7 @@ export class DashboardState {
         baselineImagedTokens: info?.baselineImagedTokens ?? 0,
         nativeInjectedTokens: info?.nativeInjectedTokens ?? 0,
         textHygieneSavedTokens: info?.textHygieneSavedTokens ?? 0,
+        hydrationTokens: hydrationTok,
         warmth: warmthGoogle,
       });
       if (typeof sidGoogle === 'string' && sidGoogle.length > 0 && e.haveUsage) {
@@ -1253,12 +1341,14 @@ export class DashboardState {
       haveUsage = e.haveUsage;
       haveBaseline = e.haveBaseline;
       creditSaving = e.creditSaving;
+      creditRawSaving = e.creditRawSaving;
+      priced = e.priced;
       actualInputEff = e.actualInputEff;
       baselineInputEff = e.baselineInputEff;
       outputEquiv = e.outputEquiv;
       rawActual = inp;
       rawBaseline = e.rawBaseline;
-      baselineForRow = creditSaving ? e.rawBaseline : 0;
+      baselineForRow = e.creditRawSaving ? e.rawBaseline : 0;
       cacheReadForRow = cachedGoogle;
       warmForRow = e.warmForRow;
     } else if (gpt) {
@@ -1278,6 +1368,7 @@ export class DashboardState {
         ev.model,
         OPENAI_CACHE_TTL_SEC,
         pxShaGpt,
+        info?.prefixAttribution,
       );
       const e = gptEff({
         model: ev.model,
@@ -1289,6 +1380,7 @@ export class DashboardState {
         baselineImagedTokens: info?.baselineImagedTokens ?? 0,
         nativeInjectedTokens: info?.nativeInjectedTokens ?? 0,
         textHygieneSavedTokens: info?.textHygieneSavedTokens ?? 0,
+        hydrationTokens: hydrationTok,
         warmth: warmthGpt,
         compressed,
       });
@@ -1309,6 +1401,8 @@ export class DashboardState {
       haveUsage = e.haveUsage;
       haveBaseline = e.haveBaseline;
       creditSaving = e.creditSaving;
+      creditRawSaving = e.creditRawSaving;
+      priced = e.priced;
       actualInputEff = e.actualInputEff;
       baselineInputEff = e.baselineInputEff;
       outputEquiv = e.outputEquiv;
@@ -1320,14 +1414,11 @@ export class DashboardState {
     } else {
       haveUsage = u !== undefined && (inp > 0 || out > 0 || cc > 0 || cr > 0);
       const baseline = info?.baselineTokens;
+      const aPricing = resolvePricing(ev.model, { promptTokens: inp + cc + cr, at: eventMs });
+      // Legacy pre-model-field Anthropic /v1/messages rows share Anthropic's
+      // uniform 1.25x / 0.1x cache policy; named unpriced models stay unpriced.
+      priced = aPricing.priced || (!ev.model && priceMode() === 'legacy');
 
-      // Honest gating: only attribute savings when BOTH baseline probes
-      // resolved (status === 'ok'). When the cacheable-prefix probe failed
-      // (status === 'partial') we previously fell through to cacheable=0,
-      // which silently charges the unproxied counterfactual the cold-input
-      // rate on tokens that actually would have been cache-discounted —
-      // fabricating "$ saved". Excluding the row is the only honest move
-      // until the probe succeeds.
       const probeOk = isUsableAnthropicBaselineProbe({
         baselineTokens: baseline,
         probeStatus: info?.baselineProbeStatus,
@@ -1337,27 +1428,14 @@ export class DashboardState {
       haveBaseline = typeof baseline === 'number' && baseline > 0 && probeOk;
 
       const writeRateNow = anthropicWriteRate5m(ev.model);
-      // Weighted INPUT cost we actually paid this turn.
-      actualInputEff = haveUsage
+      actualInputEff = haveUsage && priced
         ? computeActualInputEffWithCacheTier(inp, cc, cr, cc1h, cc5m, anthropicReadRate(ev.model), writeRateNow)
         : 0;
 
-      // inkling only reduces input by imaging the static slab. An UNCOMPRESSED
-      // row had its body forwarded untouched, so its unproxied counterfactual
-      // IS exactly what it paid — crediting the cache-modeled baseline there
-      // (which prices the prefix at the cache-READ rate) fabricates savings on
-      // passthrough traffic. Only credit the counterfactual when the row was
-      // actually compressed AND we have a usable probe.
-      creditSaving = haveBaseline && haveUsage && compressed;
+      creditRawSaving = haveBaseline && haveUsage && compressed;
+      creditSaving = creditRawSaving && priced;
 
-      // Cache-aware baseline. INVARIANT: inkling is credited ONLY for the text it
-      // imaged away — NEVER for caching. The imagined text path is warm when
-      // cr>0, or when a same-prefix prior completed within the TTL (text would
-      // have read its own cache even if inkling's image busted the real one).
-      // Uncompressed rows fall back to actualInputEff → zero savings.
       const cacheable = info?.baselineCacheableTokens ?? 0;
-      // Use request start for the prior lookup; an overlapping request that had
-      // not completed could not have warmed the text cache for this one.
       const sidNow = info?.firstUserSha8;
       const prefixShaNow = info?.systemSha8;
       const completionSec = Date.now() / 1000;
@@ -1366,7 +1444,6 @@ export class DashboardState {
         typeof sidNow === 'string' && sidNow.length > 0
           ? this.lruGet(this.baselineWarmth, sidNow)
           : undefined;
-      // Centralised in deriveBaselineWarmth so update()/replay()/sessions can't drift.
       const toolsShaNow = info?.cachePrefixToolsSha8;
       const { warm, prevCacheable } = deriveBaselineWarmth(
         warmthPrev,
@@ -1395,28 +1472,33 @@ export class DashboardState {
           )
         : actualInputEff;
       const hygieneTok = info?.textHygieneSavedTokens ?? 0;
-      if (!haveBaseline && compressed && haveUsage && hygieneTok > 0 && (info?.imageCount ?? 0) === 0) {
+      let syntheticRawBaseline = 0;
+      if (!haveBaseline && compressed && haveUsage && (hygieneTok > 0 || hydrationTok > 0) && (info?.imageCount ?? 0) === 0) {
         haveBaseline = true;
-        creditSaving = true;
-        if (warm && cr === 0) {
-          const unproxiedRaw = inp + cc + hygieneTok;
-          const reusedTarget = prevCacheable > 0 ? prevCacheable : (warmthPrev?.observedCachedTokens ?? 0);
-          if (reusedTarget > 0) {
-            const reused = Math.min(unproxiedRaw, reusedTarget);
-            const createRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateNow) : 1.0;
-            baselineInputEff = reused * readRateNow + (unproxiedRaw - reused) * createRate;
+        creditRawSaving = true;
+        syntheticRawBaseline = Math.max(0, inp + cc + cr + hygieneTok - hydrationTok);
+        if (priced) {
+          creditSaving = true;
+          if (warm && cr === 0) {
+            const unproxiedRaw = Math.max(0, inp + cc + hygieneTok - hydrationTok);
+            const reusedTarget = prevCacheable > 0 ? prevCacheable : (warmthPrev?.observedCachedTokens ?? 0);
+            if (reusedTarget > 0) {
+              const reused = Math.min(unproxiedRaw, reusedTarget);
+              const createRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateNow) : 1.0;
+              baselineInputEff = reused * readRateNow + (unproxiedRaw - reused) * createRate;
+            } else {
+              const createRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateNow) : 1.0;
+              baselineInputEff = actualInputEff + hygieneTok * readRateNow - hydrationTok * createRate;
+            }
           } else {
-            baselineInputEff = actualInputEff + hygieneTok * readRateNow;
+            const deltaWeight = cr > 0
+              ? readRateNow
+              : cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateNow) : 1.0;
+            const newRate = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateNow) : 1.0;
+            baselineInputEff = actualInputEff + hygieneTok * deltaWeight - hydrationTok * newRate;
           }
-        } else {
-          const deltaWeight = cr > 0
-            ? readRateNow
-            : cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateNow) : 1.0;
-          baselineInputEff = actualInputEff + hygieneTok * deltaWeight;
         }
       }
-      // Record this completed turn's prefix for later warmth/split decisions.
-      // Carry the prior cacheable when this row has no probe.
       if (typeof sidNow === 'string' && sidNow.length > 0 && haveUsage) {
         this.lruSet(
           this.baselineWarmth,
@@ -1435,17 +1517,11 @@ export class DashboardState {
         );
       }
 
-      // Output tokens are identical with/without compression — the proxy never
-      // touches the response body. They show up on BOTH sides of the savings
-      // ratio at their actual rate (resolvePriceRates(model).output × input rate) so the
-      // denominator reflects the full bill the user actually pays.
-      outputEquiv = haveUsage
-        ? out * resolvePriceRates(ev.model, { promptTokens: inp + cc + cr, at: eventMs }).output
-        : 0;
+      outputEquiv = haveUsage && aPricing.priced ? out * aPricing.rates.output : 0;
       rawActual = inp + cc + cr;
       rawBaseline = probeOk && typeof baseline === 'number'
         ? baseline
-        : (creditSaving && hygieneTok > 0 ? rawActual + hygieneTok : 0);
+        : (creditRawSaving && (hygieneTok > 0 || hydrationTok > 0) ? syntheticRawBaseline : 0);
       baselineForRow = rawBaseline;
       cacheReadForRow = cr;
       warmForRow = warm; // server-observed cache read (cr>0)
@@ -1513,6 +1589,8 @@ export class DashboardState {
       textOnlyCompressed,
       haveUsage,
       creditSaving,
+      creditRawSaving,
+      priced,
       dollarEligible,
       actualInputEff,
       baselineInputEff,
@@ -1530,6 +1608,8 @@ export class DashboardState {
       sid: info?.firstUserSha8,
       hygieneTok,
       hygieneChars,
+      hydrationTok,
+      baselineSource: info?.baselineSource,
       cliffAvoided: Boolean(info?.cliffAvoided),
       cliffUsd: info?.cliffAvoided?.savedUsd ?? 0,
       measurement: ev.measurement,
@@ -1636,6 +1716,8 @@ export class DashboardState {
           let haveUsage: boolean;
           let haveBaseline: boolean;
           let creditSaving: boolean;
+          let creditRawSaving: boolean;
+          let priced: boolean;
           let actualInputEff: number;
           let baselineInputEff: number;
           let outputEquiv: number;
@@ -1652,6 +1734,7 @@ export class DashboardState {
           const nativeInjectedTok = finiteNum((t as { native_injected_tokens?: unknown }).native_injected_tokens);
           const hygieneTok = finiteNum(t.text_hygiene_saved_tokens);
           const hygieneChars = finiteNum(t.text_hygiene_saved_chars);
+          const hydrationTok = Math.max(0, finiteNum(t.hydration_tokens));
           const writeTok = finiteNum(t.cache_write_tokens);
           const imageCount = finiteNum((t as { image_count?: unknown }).image_count);
           const durationMs = Math.max(0, finiteNum(t.duration_ms));
@@ -1672,6 +1755,7 @@ export class DashboardState {
               t.model,
               DashboardState.CACHE_TTL_SEC,
               pxShaGoogleR,
+              t.prefix_attribution,
             );
             const e = googleEff({
               model: t.model,
@@ -1686,6 +1770,7 @@ export class DashboardState {
               baselineImagedTokens: baselineImagedTok,
               nativeInjectedTokens: nativeInjectedTok,
               textHygieneSavedTokens: hygieneTok,
+              hydrationTokens: hydrationTok,
               warmth: warmthGoogleR,
             });
             if (typeof sidGoogleR === 'string' && sidGoogleR.length > 0 && e.haveUsage) {
@@ -1705,12 +1790,14 @@ export class DashboardState {
             haveUsage = e.haveUsage;
             haveBaseline = e.haveBaseline;
             creditSaving = e.creditSaving;
+            creditRawSaving = e.creditRawSaving;
+            priced = e.priced;
             actualInputEff = e.actualInputEff;
             baselineInputEff = e.baselineInputEff;
             outputEquiv = e.outputEquiv;
             rawActual = inp;
             rawBaseline = e.rawBaseline;
-            baselineForRow = creditSaving ? e.rawBaseline : 0;
+            baselineForRow = e.creditRawSaving ? e.rawBaseline : 0;
             cacheReadForRow = cachedTok;
             warmForRow = e.warmForRow;
           } else if (gpt) {
@@ -1729,6 +1816,7 @@ export class DashboardState {
               t.model,
               OPENAI_CACHE_TTL_SEC,
               pxShaGptR,
+              t.prefix_attribution,
             );
             const e = gptEff({
               model: t.model,
@@ -1740,6 +1828,7 @@ export class DashboardState {
               baselineImagedTokens: baselineImagedTok,
               nativeInjectedTokens: nativeInjectedTok,
               textHygieneSavedTokens: hygieneTok,
+              hydrationTokens: hydrationTok,
               warmth: warmthGptR,
               compressed,
             });
@@ -1760,6 +1849,8 @@ export class DashboardState {
             haveUsage = e.haveUsage;
             haveBaseline = e.haveBaseline;
             creditSaving = e.creditSaving;
+            creditRawSaving = e.creditRawSaving;
+            priced = e.priced;
             actualInputEff = e.actualInputEff;
             baselineInputEff = e.baselineInputEff;
             outputEquiv = e.outputEquiv;
@@ -1773,8 +1864,8 @@ export class DashboardState {
             const baselineOpt = finiteOptNum((t as { baseline_tokens?: unknown }).baseline_tokens);
             const cacheable = finiteNum((t as { baseline_cacheable_tokens?: unknown }).baseline_cacheable_tokens);
             const probeStatus = (t as { baseline_probe_status?: string }).baseline_probe_status;
-            // Same gating rule as update(): require an explicit 'ok' status when
-            // present; fall back to "have a baseline number" for legacy JSONL.
+            const aPricingR = resolvePricing(t.model, { promptTokens: inp + cc + cr, at: eventMs });
+            priced = aPricingR.priced || (!t.model && priceMode() === 'legacy');
             const probeOk = isUsableAnthropicBaselineProbe({
               baselineTokens: baselineOpt,
               probeStatus,
@@ -1784,15 +1875,11 @@ export class DashboardState {
             haveBaseline = baselineOpt !== undefined && baselineOpt > 0 && probeOk;
             const readRateR = anthropicReadRate(t.model, { at: eventMs });
             const writeRateR = anthropicWriteRate5m(t.model, { at: eventMs });
-            actualInputEff = haveUsage
+            actualInputEff = haveUsage && priced
               ? computeActualInputEffWithCacheTier(inp, cc, cr, cc1h, cc5m, readRateR, writeRateR)
               : 0;
-            // Mirror update(): only credit the cache-modeled counterfactual on
-            // compressed rows. Uncompressed/passthrough rows fall back to the
-            // actual cost so they show zero saved (no fabricated savings).
-            creditSaving = haveBaseline && haveUsage && compressed;
-            // Warmth is reconstructed from persisted completion ts + duration_ms
-            // exactly as update() saw it live.
+            creditRawSaving = haveBaseline && haveUsage && compressed;
+            creditSaving = creditRawSaving && priced;
             const sidR = (t as { first_user_sha8?: string }).first_user_sha8;
             const prefixShaR = (t as { system_sha8?: string }).system_sha8;
             const completionSecR = eventMs / 1000;
@@ -1825,24 +1912,31 @@ export class DashboardState {
                   writeRateR,
                 )
               : actualInputEff;
-            if (!haveBaseline && compressed && haveUsage && hygieneTok > 0 && imageCount === 0) {
+            let syntheticRawBaselineR = 0;
+            if (!haveBaseline && compressed && haveUsage && (hygieneTok > 0 || hydrationTok > 0) && imageCount === 0) {
               haveBaseline = true;
-              creditSaving = true;
-              if (warmR && cr === 0) {
-                const unproxiedRawR = inp + cc + hygieneTok;
-                const reusedTargetR = prevCacheableR > 0 ? prevCacheableR : (warmthPrevR?.observedCachedTokens ?? 0);
-                if (reusedTargetR > 0) {
-                  const reusedR = Math.min(unproxiedRawR, reusedTargetR);
-                  const createRateR = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateR) : 1.0;
-                  baselineInputEff = reusedR * readRateR + (unproxiedRawR - reusedR) * createRateR;
+              creditRawSaving = true;
+              syntheticRawBaselineR = Math.max(0, inp + cc + cr + hygieneTok - hydrationTok);
+              if (priced) {
+                creditSaving = true;
+                if (warmR && cr === 0) {
+                  const unproxiedRawR = Math.max(0, inp + cc + hygieneTok - hydrationTok);
+                  const reusedTargetR = prevCacheableR > 0 ? prevCacheableR : (warmthPrevR?.observedCachedTokens ?? 0);
+                  if (reusedTargetR > 0) {
+                    const reusedR = Math.min(unproxiedRawR, reusedTargetR);
+                    const createRateR = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateR) : 1.0;
+                    baselineInputEff = reusedR * readRateR + (unproxiedRawR - reusedR) * createRateR;
+                  } else {
+                    const createRateR = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateR) : 1.0;
+                    baselineInputEff = actualInputEff + hygieneTok * readRateR - hydrationTok * createRateR;
+                  }
                 } else {
-                  baselineInputEff = actualInputEff + hygieneTok * readRateR;
+                  const deltaWeightR = cr > 0
+                    ? readRateR
+                    : cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateR) : 1.0;
+                  const newRateR = cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateR) : 1.0;
+                  baselineInputEff = actualInputEff + hygieneTok * deltaWeightR - hydrationTok * newRateR;
                 }
-              } else {
-                const deltaWeightR = cr > 0
-                  ? readRateR
-                  : cc > 0 ? (cc1h > 0 && cc1h >= cc ? 2.0 : writeRateR) : 1.0;
-                baselineInputEff = actualInputEff + hygieneTok * deltaWeightR;
               }
             }
             if (typeof sidR === 'string' && sidR.length > 0 && haveUsage) {
@@ -1862,13 +1956,11 @@ export class DashboardState {
                 DashboardState.SESSION_CAP,
               );
             }
-            outputEquiv = haveUsage
-              ? out * resolvePriceRates(t.model, { promptTokens: inp + cc + cr, at: eventMs }).output
-              : 0;
+            outputEquiv = haveUsage && aPricingR.priced ? out * aPricingR.rates.output : 0;
             rawActual = inp + cc + cr;
             rawBaseline = probeOk && baselineOpt !== undefined
               ? baselineOpt
-              : (creditSaving && hygieneTok > 0 ? rawActual + hygieneTok : 0);
+              : (creditRawSaving && (hygieneTok > 0 || hydrationTok > 0) ? syntheticRawBaselineR : 0);
             baselineForRow = rawBaseline;
             cacheReadForRow = cr;
             warmForRow = warmR;
@@ -1913,6 +2005,8 @@ export class DashboardState {
             textOnlyCompressed,
             haveUsage,
             creditSaving,
+            creditRawSaving,
+            priced,
             dollarEligible,
             actualInputEff,
             baselineInputEff,
@@ -1930,6 +2024,8 @@ export class DashboardState {
             sid: (t as { first_user_sha8?: string }).first_user_sha8,
             hygieneTok,
             hygieneChars,
+            hydrationTok,
+            baselineSource: t.baseline_source,
             cliffAvoided,
             cliffUsd,
             measurement,
@@ -2304,6 +2400,9 @@ export class DashboardState {
       events_with_measurement: totals.eventsWithMeasurement,
       text_hygiene_saved_tokens: totals.textHygieneSavedTokens,
       text_hygiene_saved_chars: totals.textHygieneSavedChars,
+      hydration_tokens: totals.hydrationTokens,
+      baseline_sources: Object.fromEntries(this.baselineSources),
+      imaging_health: imagingHealthIssues(),
       cliff_avoided_events: totals.cliffAvoidedEvents,
       cliff_saved_usd: round4(totals.cliffSavedUsd),
       uptime_sec: uptimeSec,
@@ -2313,8 +2412,10 @@ export class DashboardState {
       by_model: (() => {
         type ModelStatsWithPricing = ModelStatsPayload & {
           priced: boolean;
+          price_source: PriceSource;
           usd_priced_requests: number;
           usd_unpriced_requests: number;
+          hydration_tokens: number;
         };
         const byModel: Record<string, ModelStatsWithPricing> = {};
         for (const [model, t] of this.totalsByModel) {
@@ -2350,9 +2451,11 @@ export class DashboardState {
               saved_usd: round4(prev.saved_usd + savedUsd),
               cliff_avoided_events: prev.cliff_avoided_events + t.cliffAvoidedEvents,
               cliff_saved_usd: round4(prev.cliff_saved_usd + t.cliffSavedUsd),
-              priced: priceMode() !== 'kosha' || nextUsdUnpriced === 0 || nextUsdPriced > 0,
+              priced: isPricedModel(key) && (nextUsdUnpriced === 0 || nextUsdPriced > 0),
+              price_source: priceSourceFor(key),
               usd_priced_requests: nextUsdPriced,
               usd_unpriced_requests: nextUsdUnpriced,
+              hydration_tokens: prev.hydration_tokens + t.hydrationTokens,
             };
           } else {
             byModel[key] = {
@@ -2368,9 +2471,11 @@ export class DashboardState {
               saved_usd: savedUsd,
               cliff_avoided_events: t.cliffAvoidedEvents,
               cliff_saved_usd: round4(t.cliffSavedUsd),
-              priced: priceMode() !== 'kosha' || t.usdUnpricedRequests === 0 || t.usdPricedRequests > 0,
+              priced: isPricedModel(key) && (t.usdUnpricedRequests === 0 || t.usdPricedRequests > 0),
+              price_source: priceSourceFor(key),
               usd_priced_requests: t.usdPricedRequests,
               usd_unpriced_requests: t.usdUnpricedRequests,
+              hydration_tokens: t.hydrationTokens,
             };
           }
         }

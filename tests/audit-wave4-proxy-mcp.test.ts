@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
+import * as net from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createProxy, type ProxyConfig, type ProxyEvent } from '../src/core/proxy.js';
 import { guardProxyRequest } from '../src/core/request-guard.js';
@@ -919,13 +920,25 @@ describe('Wave 4 Track B audit fixes (Proxy, Security, Telemetry, MCP, Plugins, 
       expect(Date.now() - started).toBeLessThan(2000);
     });
 
-    it('fiche service install/uninstall --dry-run --json manages the plist cleanly', () => {
+    it('fiche service install/uninstall --dry-run --json manages the plist cleanly', async () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fiche-service-'));
       cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
       const plist = path.join(tmp, 'LaunchAgents', 'dev.fiche.proxy.plist');
+      // Isolate from any live daemon: `service uninstall` POSTs /api/shutdown
+      // to 127.0.0.1:$PORT, which defaults to the real daemon's 47821.
+      const isolatedPort = await new Promise<number>((resolve, reject) => {
+        const srv = net.createServer();
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', () => {
+          const addr = srv.address();
+          const port = addr && typeof addr === 'object' ? addr.port : 0;
+          srv.close((err) => (err || port === 0 ? reject(err ?? new Error('no port')) : resolve(port)));
+        });
+      });
       const env = {
         ...process.env,
         HOME: tmp,
+        PORT: String(isolatedPort),
         FICHE_PLIST_PATH: plist,
         FICHE_SERVICE_NO_LAUNCHCTL: '1',
       };

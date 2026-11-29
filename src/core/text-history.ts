@@ -1022,6 +1022,11 @@ export function planAndApplyTextEpochs(args: TextEpochPlanArgs): TextEpochPlanRe
     const epochRates = effectiveTtlSec !== args.ttlSec
       ? resolvePriceRates(args.model, { promptTokens: 0, ttlSec: effectiveTtlSec })
       : rates;
+    // Unpriced model (pricing.ts): no ratios, so nothing can show that
+    // rewriting bytes the upstream already cached pays back. Seal nothing new;
+    // an epoch this session already sealed is re-applied below unchanged, which
+    // keeps the sent prefix byte-stable rather than rewriting it.
+    if (!epochRates && !alreadySealed) continue;
 
     const coalescedInWave =
       !alreadySealed &&
@@ -1032,7 +1037,11 @@ export function planAndApplyTextEpochs(args: TextEpochPlanArgs): TextEpochPlanRe
     if (!coldRepack && !coalescedInWave) {
       let blockSum = 0;
       for (const b of args.blocks) {
-        if (b.msgIndex > epochLastMsg && b.msgIndex <= horizonEndMsg) {
+        if (
+          b.msgIndex <= horizonEndMsg &&
+          (b.msgIndex > epochLastMsg ||
+            (b.msgIndex === epochLastMsg && (b.blockIndex ?? 0) > epochLastBlockIdx))
+        ) {
           const tok = blockTokensByBlock.get(b) ?? 0;
           blockSum += tok;
           if (b.msgIndex < cutoffMsg) {
@@ -1054,16 +1063,21 @@ export function planAndApplyTextEpochs(args: TextEpochPlanArgs): TextEpochPlanRe
     }
     if (!alreadySealed && breakerState === 'half_open' && downstreamCachedTokens > 0) continue;
 
-    const effectiveWriteRate = isImplicitAutoCache
-      ? Math.min(epochRates.write, 1)
-      : epochRates.write;
+    // `epochRates` is null only for an already-sealed epoch (see above), whose
+    // re-application is not gated on payback.
+    const readRate = epochRates?.read ?? 0;
+    const effectiveWriteRate = epochRates === null
+      ? 1
+      : isImplicitAutoCache
+        ? Math.min(epochRates.write, 1)
+        : epochRates.write;
     const savedTok = epochRawTokens - epochDigestTokens;
-    const savedPerRead = savedTok * epochRates.read;
+    const savedPerRead = savedTok * readRate;
     const transitionCost = coalescedInWave
       ? (epochDigestTokens - epochRawTokens) * effectiveWriteRate
       : epochDigestTokens * effectiveWriteRate -
-        epochRawTokens * epochRates.read +
-        downstreamCachedTokens * (effectiveWriteRate - epochRates.read);
+        epochRawTokens * readRate +
+        downstreamCachedTokens * (effectiveWriteRate - readRate);
     const paybackReads =
       savedPerRead > 0 ? Math.ceil(Math.max(0, transitionCost) / savedPerRead) : Infinity;
 
