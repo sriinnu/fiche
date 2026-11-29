@@ -4,6 +4,20 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.0
+
+- **Honesty Accounting, Cache Preservation & Fail-Open Safety (`src/core/{proxy,transform,session-state,openai,google,baseline,text-hygiene}.ts`, `src/{dashboard,sessions,turn-report}.ts`)**:
+  - Switched net savings ledger, dashboard summaries, and session rollups to billable dollar attribution with explicit `null` when upstream pricing is unattested (`imagingHealth` + pricing assumptions surfaced cleanly).
+  - Hardened provider prefix-cache preservation across trailing tool loops, isolated user-message/system barriers, and added opt-in immutable-prefix cache preservation mode (`Bold A`), session holdout baseline evaluation (`Bold B`), per-stage transform timing/budget telemetry (`E7`), and Google `systemInstruction` composition (`E10`).
+- **Shadow-Verified Daemon Self-Heal (`src/node.ts`, `src/service-paths.ts`, `src/self-heal.ts`)**:
+  - Added shadow verification, quarantine rollback, and LaunchAgent version-pin checks under `fiche service self-heal [--check | --apply] [--force]`.
+- **Single Version Source, Shared Agent Catalog & Always-Wrap Warp (`src/core/{version,agent-catalog}.ts`, `src/warp/`, `src/node.ts`)**:
+  - Centralized TypeScript and Swift version resolution (`FICHE_VERSION` / `FicheAppVersion`) with dynamic build numbers in `bundle.sh` and `release.yml`, and dropped Titan GPG signing on temporary Homebrew tap PR commits (`scripts/update-homebrew-tap.sh`).
+  - Added unified `DESKTOP_AGENT_CATALOG` & `CLI_AGENT_CATALOG` with `fiche agents [--json]` and framework-aware `--proxy-server` gating (`Cline` Tauri and `Zed` native bundles omit Chromium flags).
+  - Updated `fiche warp` to always launch wrapped (failing open direct if the local daemon is down, with `--allow-unwrapped-fallback` opt-out) and added graceful running-instance detection (`--relaunch`, `osascript` bundle-ID quit) and SwiftUI `Focus` actions.
+- **`FicheBarCore` & macOS CI (`apps/macos-bar/`, `.github/workflows/ci.yml`)**:
+  - Extracted pure-Swift `FicheBarCore` models/version/catalog types with `FicheBarCoreTests` and added a `macos-15` CI job running `swift test` and `./apps/macos-bar/bundle.sh --unsigned --no-install`.
+
 ## 0.20.1
 
 - **DeepSeek Harness & Desktop Agent Discovery**: Added desktop app detection for `DeepSeek Harness`, `Kimi Code`, `MiniMax Code`, and `Cline` in `FicheBar` and `fiche providers detect`.

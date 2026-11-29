@@ -12,7 +12,7 @@
 declare const __FICHE_VERSION__: string | undefined;
 declare const __INKLING_VERSION__: string | undefined;
 
-export const FALLBACK_FICHE_VERSION = '0.20.1';
+export const FALLBACK_FICHE_VERSION = '0.21.0';
 
 export const FICHE_VERSION: string =
   typeof __FICHE_VERSION__ === 'string' && __FICHE_VERSION__.length > 0

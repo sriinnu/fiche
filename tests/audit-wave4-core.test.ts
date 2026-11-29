@@ -259,6 +259,17 @@ describe('Wave 4 Core Engine & Benchmark P0/P1 Regressions', () => {
           input: [{ role: 'user', content: [{ type: 'input_text', text: 'a'.repeat(30_000) }] }],
         }),
       );
+      // Warm one-time BPE rank table & JIT initialization before timing the 30 KB unbroken blob.
+      await transformOpenAIResponses(
+        new TextEncoder().encode(
+          JSON.stringify({
+            model: 'gpt-6-astra',
+            instructions: 'Warmup.',
+            input: [{ role: 'user', content: [{ type: 'input_text', text: 'warmup' }] }],
+          }),
+        ),
+        { compress: true },
+      );
       const t0 = performance.now();
       const res = await transformOpenAIResponses(body, { compress: true });
       const dt = performance.now() - t0;

@@ -18,7 +18,7 @@ Usage: update-homebrew-tap.sh <X.Y.Z> [--dry-run] [--no-merge] [--formula-only |
 
 Options:
   --dry-run       Print generated Formula/fiche.rb and Casks/fichebar.rb without fetching/pushing to tap
-  --no-merge      Push signed commit + open PR on sriinnu/homebrew-tap, do not squash-merge
+  --no-merge      Push commit + open PR on sriinnu/homebrew-tap, do not squash-merge
   --formula-only  Only update Formula/fiche.rb
   --cask-only     Only update Casks/fichebar.rb
   -h, --help      Show this help
@@ -296,7 +296,7 @@ if git -C "$tmp/tap" diff --quiet && [[ -z "$(git -C "$tmp/tap" status --porcela
   echo "==> Open PR ${branch} already matches requested updates."
 else
   git -C "$tmp/tap" add -A
-  git -C "$tmp/tap" commit -q -S -m "fiche / fichebar ${VERSION}"
+  git -C "$tmp/tap" commit -q --no-gpg-sign -m "fiche / fichebar ${VERSION}"
   git -C "$tmp/tap" push -q -u origin "$branch"
   if [[ "$pr_state" != "OPEN" ]]; then
     gh pr create --repo "$TAP" --base main --head "$branch" \
