@@ -1941,9 +1941,24 @@ Usage:
     }
 
     const plistInstalled = fs.existsSync(plistPath);
-    const health = dryRun ? null : await fetchHealth(port);
+    const health = dryRun ? null : await fetchHealth(port, 5_000);
     const daemonVersion = typeof health?.version === 'string' ? health.version : null;
     const daemonRunning = Boolean(health);
+    let launchdProcessRunning = false;
+    let launchdPid: number | null = null;
+    if (!daemonRunning && plistInstalled && !dryRun && process.platform === 'darwin') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+      const printRes = runLaunchctl(['print', `gui/${uid}/${serviceLabel}`], dryRun);
+      if (printRes.status === 0) {
+        const stateMatch = printRes.stdout.match(/^\s*state\s*=\s*(\S+)/m);
+        const pidMatch = printRes.stdout.match(/^\s*pid\s*=\s*(\d+)/m);
+        const parsedPid = pidMatch ? Number(pidMatch[1]) : NaN;
+        if (stateMatch?.[1] === 'running' && Number.isSafeInteger(parsedPid) && parsedPid > 1) {
+          launchdProcessRunning = true;
+          launchdPid = parsedPid;
+        }
+      }
+    }
     const activeRequests = typeof health?.active_requests === 'number' ? health.active_requests : null;
     const prevPid = typeof health?.pid === 'number' ? health.pid : undefined;
     const cliVersion = resolvedCliVersion();
@@ -1981,6 +1996,8 @@ Usage:
       cliVersion,
       daemonVersion,
       daemonRunning,
+      launchdProcessRunning,
+      launchdPid,
       activeRequests,
       plistInstalled,
       serviceIssues: assessment.issues,
@@ -3576,6 +3593,21 @@ async function main(): Promise<void> {
   shutdownHandler = shutdown;
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('uncaughtException', (err: unknown) => {
+    const e = err as { code?: unknown; message?: unknown; stack?: unknown } | null;
+    const code = typeof e?.code === 'string' ? e.code : '';
+    const msg = typeof e?.message === 'string' ? e.message : '';
+    const stack = typeof e?.stack === 'string' ? e.stack : '';
+    if (
+      code === 'UND_ERR_INFO' &&
+      (msg.includes('socket idle timeout') || stack.includes('onHttp2SessionIdleTimeout'))
+    ) {
+      console.error('[fiche] warning: suppressed non-fatal undici HTTP/2 idle-timeout stream error (UND_ERR_INFO)');
+      return;
+    }
+    console.error('[fiche] uncaught exception:', err);
+    process.exit(1);
+  });
 
   const announce = () => {
     const routes = resolveUpstreams(config);
@@ -3753,18 +3785,19 @@ async function main(): Promise<void> {
         Number.isFinite(parsedHorizon) && parsedHorizon >= 1 && parsedHorizon <= 100
           ? { historyAmortizationHorizon: parsedHorizon }
           : {};
+      const DEFAULT_DAEMON_TRANSFORM_BUDGET_MS = 500;
       const rawBudgetMs = (readBrandEnv('TRANSFORM_BUDGET_MS') ?? '').trim();
       const parsedBudgetMs = rawBudgetMs ? Number.parseInt(rawBudgetMs, 10) : NaN;
       const budgetOpt =
-        Number.isFinite(parsedBudgetMs) && parsedBudgetMs > 0
-          ? { transformBudgetMs: parsedBudgetMs }
-          : {};
+        rawBudgetMs === '0'
+          ? {}
+          : Number.isFinite(parsedBudgetMs) && parsedBudgetMs > 0
+            ? { transformBudgetMs: parsedBudgetMs }
+            : { transformBudgetMs: DEFAULT_DAEMON_TRANSFORM_BUDGET_MS };
       const rawImmutable = (readBrandEnv('HYGIENE_IMMUTABLE') ?? '').trim();
-      const immutableOpt = /^(1|true|yes|on)$/i.test(rawImmutable)
-        ? { immutablePrefixHygiene: true }
-        : /^(0|false|no|off)$/i.test(rawImmutable)
-          ? { immutablePrefixHygiene: false }
-          : {};
+      const immutableOpt = /^(0|false|no|off)$/i.test(rawImmutable)
+        ? { immutablePrefixHygiene: false }
+        : { immutablePrefixHygiene: true };
       return {
         ...horizonOpt,
         ...budgetOpt,

@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { resetGooglePrefixDigests, transformGoogleGenerateContent } from '../src/core/google.js';
 import { resetGlobalPrefixTape } from '../src/core/prefix-tape.js';
 import { resetSessionState } from '../src/core/session-state.js';
 import { transformRequest } from '../src/core/transform.js';
@@ -88,6 +89,7 @@ function makeAnthropic1hBody(ttl: '1h' | '5m', sessionTag: string): Uint8Array {
 afterEach(() => {
   resetGlobalPrefixTape();
   resetSessionState();
+  resetGooglePrefixDigests();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -174,5 +176,61 @@ describe('Windowed by_model_today and by_model_7d on /proxy-stats', () => {
     expect(payload.by_model_today?.['claude-opus-5-5']?.requests).toBe(1);
     expect(payload.by_model_7d?.['gemini-4-hydrogen-high']?.requests).toBe(1);
     expect(payload.by_model_7d?.['claude-fable-5-2']).toBeUndefined();
+  });
+});
+
+describe('Google Gemini immutablePrefixHygiene guard', () => {
+  it('enables immutable_prefix cleanly when immutablePrefixHygiene is true and keeps library default backward-compatible', async () => {
+    const mkGoogleBody = (tag: string): Uint8Array => {
+      const prefixLog = Array.from(
+        { length: 45 },
+        (_, i) => `2026-11-30T13:01:${String(i).padStart(2, '0')}Z INFO build worker prefix=${tag} item=${i} status=ok`,
+      ).join('\n');
+      const tailLog = Array.from(
+        { length: 45 },
+        (_, i) => `2026-11-30T13:02:${String(i).padStart(2, '0')}Z INFO build worker tail=${tag} item=${i} status=ok`,
+      ).join('\n');
+      return enc({
+        systemInstruction: {
+          parts: [{ text: `System policy for ${tag}: Follow instructions carefully. `.repeat(20) }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: `Initial request for ${tag}: ` + 'inspect project files. '.repeat(20) }],
+          },
+          {
+            role: 'model',
+            parts: [{ functionCall: { name: 'read_log', args: { path: 'prefix.log' } } }],
+          },
+          {
+            role: 'user',
+            parts: [{ functionResponse: { name: 'read_log', response: { output: prefixLog } } }],
+          },
+          {
+            role: 'model',
+            parts: [{ functionCall: { name: 'run_check', args: { path: 'tail.log' } } }],
+          },
+          {
+            role: 'user',
+            parts: [{ functionResponse: { name: 'run_check', response: { output: tailLog } } }],
+          },
+        ],
+      });
+    };
+
+    const enabledGoogle = await transformGoogleGenerateContent(
+      mkGoogleBody('g-enabled'),
+      'gemini-4-hydrogen-high',
+      { compress: true, imageCompress: false, textHygiene: 'on', immutablePrefixHygiene: true },
+    );
+    expect(enabledGoogle.info.textHygieneStages ?? []).toContain('immutable_prefix');
+
+    const defaultGoogle = await transformGoogleGenerateContent(
+      mkGoogleBody('g-default'),
+      'gemini-4-hydrogen-high',
+      { compress: true, imageCompress: false, textHygiene: 'on' },
+    );
+    expect(defaultGoogle.info.textHygieneStages ?? []).not.toContain('immutable_prefix');
   });
 });

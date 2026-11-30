@@ -190,6 +190,32 @@ describe('planSelfHeal state machine', () => {
     expect(forced.action).toBe('local_heal');
   });
 
+  it('defers when launchd process is running even if /api/health timed out, unless forceApply is set', () => {
+    const busyTimeoutPlan = planSelfHeal(
+      basePlanInput({
+        cliVersion: '0.21.1',
+        daemonVersion: null,
+        daemonRunning: false,
+        launchdProcessRunning: true,
+        launchdPid: 31247,
+      }),
+    );
+    expect(busyTimeoutPlan.action).toBe('defer_busy');
+    expect(busyTimeoutPlan.reason).toContain('pid 31247');
+
+    const forcedBusyPlan = planSelfHeal(
+      basePlanInput({
+        cliVersion: '0.21.1',
+        daemonVersion: null,
+        daemonRunning: false,
+        launchdProcessRunning: true,
+        launchdPid: 31247,
+        forceApply: true,
+      }),
+    );
+    expect(forcedBusyPlan.action).toBe('local_heal');
+  });
+
   it('plans local_heal when CLI is ahead of daemon or plist/skew issues exist', () => {
     const skewPlan = planSelfHeal(basePlanInput({ cliVersion: '0.21.0', daemonVersion: '0.20.1' }));
     expect(skewPlan.action).toBe('local_heal');

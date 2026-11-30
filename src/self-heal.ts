@@ -290,6 +290,8 @@ export interface SelfHealPlanInput {
   readonly cliVersion: string;
   readonly daemonVersion: string | null;
   readonly daemonRunning: boolean;
+  readonly launchdProcessRunning?: boolean;
+  readonly launchdPid?: number | null;
   readonly activeRequests: number | null;
   readonly plistInstalled: boolean;
   readonly serviceIssues: readonly ServiceIssue[];
@@ -348,6 +350,13 @@ export function planSelfHeal(input: SelfHealPlanInput): SelfHealPlan {
       issue.code === 'plist_path_versioned' ||
       issue.code === 'daemon_version_mismatch',
   );
+  if (!input.daemonRunning && input.launchdProcessRunning && !force) {
+    return {
+      action: 'defer_busy',
+      targetVersion: parseSemver(input.cliVersion)?.raw ?? input.cliVersion,
+      reason: `daemon${input.launchdPid ? ` (pid ${input.launchdPid})` : ''} is running under launchd but /api/health timed out (busy); deferring self-heal`,
+    };
+  }
   const cliAheadOfDaemon =
     input.daemonVersion !== null &&
     parseSemver(input.cliVersion) !== null &&
