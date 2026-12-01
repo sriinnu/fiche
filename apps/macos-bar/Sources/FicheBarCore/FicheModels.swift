@@ -209,6 +209,36 @@ public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
         return "\(months[month - 1]) \(day)"
     }
 
+    public init(
+        date: String,
+        requests: Int = 0,
+        compressed: Int = 0,
+        imaged: Int = 0,
+        textCompressed: Int = 0,
+        baselineInputWeighted: Double = 0,
+        actualInputWeighted: Double = 0,
+        savedTokens: Double = 0,
+        rawSavedTokens: Double = 0,
+        savedPct: Double = 0,
+        savedUsd: Double = 0,
+        cliffSavedUsd: Double = 0,
+        isToday: Bool = false
+    ) {
+        self.date = date
+        self.requests = requests
+        self.compressed = compressed
+        self.imaged = imaged
+        self.textCompressed = textCompressed
+        self.baselineInputWeighted = baselineInputWeighted
+        self.actualInputWeighted = actualInputWeighted
+        self.savedTokens = savedTokens
+        self.rawSavedTokens = rawSavedTokens
+        self.savedPct = savedPct
+        self.savedUsd = savedUsd
+        self.cliffSavedUsd = cliffSavedUsd
+        self.isToday = isToday
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.date = c.firstString("date") ?? ""
@@ -226,6 +256,59 @@ public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
         self.savedUsd = c.firstDouble("saved_usd", "savedUsd") ?? 0
         self.cliffSavedUsd = c.firstDouble("cliff_saved_usd", "cliffSavedUsd") ?? 0
         self.isToday = c.firstBool("is_today", "isToday") ?? false
+    }
+}
+
+public struct HourlySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
+    public let hour: Int
+    public let requests: Int
+    public let compressed: Int
+    public let imaged: Int
+    public let textCompressed: Int
+    public let baselineInputWeighted: Double
+    public let actualInputWeighted: Double
+    public let savedTokens: Double
+    public let rawSavedTokens: Double
+    public let savedPct: Double
+    public let savedUsd: Double
+    public let cliffSavedUsd: Double
+    public let isCurrentHour: Bool
+
+    public var id: Int { hour }
+    public var hourLabel: String { String(format: "%02d:00", hour) }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.hour = c.firstInt("hour") ?? 0
+        self.requests = c.firstInt("requests") ?? 0
+        self.compressed = c.firstInt("compressed", "compressed_requests", "compressedRequests") ?? 0
+        self.imaged = c.firstInt("imaged", "imaged_requests", "imagedRequests") ?? 0
+        self.textCompressed = c.firstInt("text_compressed", "textCompressed", "text_compressed_requests") ?? 0
+        let baseline = c.firstDouble("baseline_input_weighted", "baselineInputWeighted") ?? 0
+        let actual = c.firstDouble("actual_input_weighted", "actualInputWeighted") ?? 0
+        self.baselineInputWeighted = baseline
+        self.actualInputWeighted = actual
+        self.savedTokens = c.firstDouble("saved_tokens", "savedTokens", "saved_input_tokens") ?? (baseline - actual)
+        self.rawSavedTokens = c.firstDouble("raw_saved_tokens", "rawSavedTokens") ?? 0
+        self.savedPct = c.firstDouble("saved_pct", "savedPct") ?? 0
+        self.savedUsd = c.firstDouble("saved_usd", "savedUsd") ?? 0
+        self.cliffSavedUsd = c.firstDouble("cliff_saved_usd", "cliffSavedUsd") ?? 0
+        self.isCurrentHour = c.firstBool("is_current_hour", "isCurrentHour") ?? false
+    }
+}
+
+public struct RollupRelayInfo: Decodable, Sendable, Equatable {
+    public let sealedDays: Int
+    public let lastSealedDate: String?
+    public let liveDate: String
+    public let cacheHit: Bool
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.sealedDays = c.firstInt("sealed_days", "sealedDays") ?? 0
+        self.lastSealedDate = c.firstString("last_sealed_date", "lastSealedDate")
+        self.liveDate = c.firstString("live_date", "liveDate") ?? ""
+        self.cacheHit = c.firstBool("cache_hit", "cacheHit") ?? false
     }
 }
 
@@ -406,6 +489,9 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
     public let byModel7d: [String: ModelStats]?
     public let today: DailySavingsPoint?
     public let daily: [DailySavingsPoint]
+    public let hourlyToday: [HourlySavingsPoint]
+    public let dailyHistory: [DailySavingsPoint]
+    public let rollupRelay: RollupRelayInfo?
 
     public func models(for scope: ModelStatsScope) -> [String: ModelStats] {
         switch scope {
@@ -456,6 +542,14 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
             ?? (try? c.decodeIfPresent([String: ModelStats].self, forKey: DynamicCodingKey("byModel7d")))
         self.today = try? c.decodeIfPresent(DailySavingsPoint.self, forKey: DynamicCodingKey("today"))
         self.daily = (try? c.decodeIfPresent([DailySavingsPoint].self, forKey: DynamicCodingKey("daily"))) ?? []
+        self.hourlyToday = (try? c.decodeIfPresent([HourlySavingsPoint].self, forKey: DynamicCodingKey("hourly_today")))
+            ?? (try? c.decodeIfPresent([HourlySavingsPoint].self, forKey: DynamicCodingKey("hourlyToday")))
+            ?? []
+        self.dailyHistory = (try? c.decodeIfPresent([DailySavingsPoint].self, forKey: DynamicCodingKey("daily_history")))
+            ?? (try? c.decodeIfPresent([DailySavingsPoint].self, forKey: DynamicCodingKey("dailyHistory")))
+            ?? []
+        self.rollupRelay = (try? c.decodeIfPresent(RollupRelayInfo.self, forKey: DynamicCodingKey("rollup_relay")))
+            ?? (try? c.decodeIfPresent(RollupRelayInfo.self, forKey: DynamicCodingKey("rollupRelay")))
     }
 }
 

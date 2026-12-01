@@ -17,6 +17,31 @@ export interface DailySavingsPoint {
   is_today: boolean;
 }
 
+/** Per-hour local aggregation point for today (backing the 1D heatmap). */
+export interface HourlySavingsPoint {
+  hour: number; // 0..23 local hour
+  requests: number;
+  compressed: number;
+  imaged: number;
+  text_compressed: number;
+  baseline_input_weighted: number;
+  actual_input_weighted: number;
+  saved_tokens: number;
+  raw_saved_tokens: number;
+  saved_pct: number;
+  saved_usd: number;
+  cliff_saved_usd: number;
+  is_current_hour: boolean;
+}
+
+/** Metadata describing the immutable daily-rollup relay state. */
+export interface RollupRelayInfo {
+  sealed_days: number;
+  last_sealed_date: string | null;
+  live_date: string;
+  cache_hit: boolean;
+}
+
 /** Per-model aggregate slice inside /proxy-stats. */
 export interface ModelStatsPayload {
   requests: number;
@@ -109,6 +134,9 @@ export interface StatsPayload {
   by_model_7d?: Record<string, ModelStatsPayload>;
   today?: DailySavingsPoint;
   daily?: DailySavingsPoint[];
+  hourly_today?: HourlySavingsPoint[];
+  daily_history?: DailySavingsPoint[];
+  rollup_relay?: RollupRelayInfo;
   render_cache?: {
     entries: number;
     bytes: number;

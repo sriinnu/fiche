@@ -3049,6 +3049,17 @@ let responseContentType: string | undefined;
               r.info.prefixFirstChangeIndex = prefixAttr.outboundFirstChange.index;
             }
           }
+          if (
+            optsWithSession.immutablePrefixHygiene === true &&
+            prefixAttr.attribution === 'fiche'
+          ) {
+            const loc = prefixAttr.outboundFirstChange
+              ? `${prefixAttr.outboundFirstChange.section}${prefixAttr.outboundFirstChange.index !== undefined ? `[${prefixAttr.outboundFirstChange.index}]` : ''}`
+              : 'unknown';
+            console.warn(
+              `[fiche] immutable-prefix drift warning: model=${routeModel ?? 'unknown'} session=${r.info.sessionKey ?? r.info.firstUserSha8 ?? 'none'} loc=${loc} stages=${(r.info.textHygieneStages ?? []).join(',') || 'none'}`,
+            );
+          }
           requestImagedUpstream = Boolean(r.info.compressed && (r.info.imageCount ?? 0) > 0);
           // Probes go to the configured Anthropic upstream with the host's keys; a
           // followed request's prompt must not be copied there.

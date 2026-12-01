@@ -28,6 +28,16 @@ enum DailyChartMetric: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum HeatmapRange: String, CaseIterable, Identifiable {
+    case day = "1D"
+    case week = "1W"
+    case month = "1M"
+    case year = "1Y"
+    case all = "All"
+
+    var id: String { rawValue }
+}
+
 private enum EngineMode: String {
     case optical = "OPTICAL"
     case hybrid = "HYBRID"
@@ -1210,6 +1220,23 @@ struct PopoverView: View {
             Band {
                 DailySavingsChartView(
                     points: dailyPoints,
+                    metric: $controller.dailyMetric,
+                    theme: theme
+                )
+            }
+
+            let heatmapTrailing = (stats?.rollupRelay?.sealedDays ?? 0) > 0
+                ? "Relay · \(stats?.rollupRelay?.sealedDays ?? 0)d sealed"
+                : nil
+            SectionHeader(
+                title: "Heatmap",
+                trailing: heatmapTrailing
+            )
+
+            Band {
+                SavingsHeatmapView(
+                    stats: stats,
+                    range: $controller.heatmapRange,
                     metric: $controller.dailyMetric,
                     theme: theme
                 )
@@ -3984,6 +4011,482 @@ private struct DailySavingsChartView: View {
         .accessibilityLabel(chartAccessibilitySummary)
         .onDisappear {
             hoveredDate = nil
+        }
+    }
+}
+
+private struct HeatmapCell: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let value: Double
+    let savedTokens: Double
+    let savedUsd: Double
+    let requests: Int
+    let isCurrent: Bool
+    let isPlaceholder: Bool
+}
+
+private struct HeatmapWeekColumn: Identifiable {
+    let id: String
+    let monthLabel: String?
+    let cells: [HeatmapCell]
+}
+
+private struct SavingsHeatmapView: View {
+    let stats: ProxyStatsResponse?
+    @Binding var range: HeatmapRange
+    @Binding var metric: DailyChartMetric
+    let theme: Theme
+    @State private var hoveredCell: HeatmapCell? = nil
+
+    private static let dateParser: DateFormatter = {
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = .current
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private static let monthAbbrs = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    private static let weekdayHeader = ["M", "T", "W", "T", "F", "S", "S"]
+
+    private var negColor: Color {
+        theme.layout == .editorial ? theme.danger : theme.warn
+    }
+
+    private func mondayBasedIndex(_ date: Date, cal: Calendar) -> Int {
+        // Calendar weekday: 1 = Sun, 2 = Mon ... 7 = Sat -> Mon = 0 ... Sun = 6
+        let wd = cal.component(.weekday, from: date)
+        return (wd + 5) % 7
+    }
+
+    private func buildHourlyCells() -> [HeatmapCell] {
+        let currentHour = Calendar.current.component(.hour, from: Date())
+        let byHour = Dictionary(uniqueKeysWithValues: (stats?.hourlyToday ?? []).map { ($0.hour, $0) })
+        return (0..<24).map { h in
+            if let pt = byHour[h] {
+                let v = metric == .usd ? pt.savedUsd : pt.savedTokens
+                return HeatmapCell(
+                    id: "h-\(h)",
+                    label: "Today \(pt.hourLabel)",
+                    value: v,
+                    savedTokens: pt.savedTokens,
+                    savedUsd: pt.savedUsd,
+                    requests: pt.requests,
+                    isCurrent: pt.isCurrentHour,
+                    isPlaceholder: false
+                )
+            }
+            return HeatmapCell(
+                id: "h-\(h)",
+                label: String(format: "Today %02d:00", h),
+                value: 0,
+                savedTokens: 0,
+                savedUsd: 0,
+                requests: 0,
+                isCurrent: h == currentHour,
+                isPlaceholder: false
+            )
+        }
+    }
+
+    private func historyLookup() -> [String: DailySavingsPoint] {
+        var map: [String: DailySavingsPoint] = [:]
+        for p in (stats?.daily ?? []) {
+            map[p.date] = p
+        }
+        for p in (stats?.dailyHistory ?? []) {
+            map[p.date] = p
+        }
+        return map
+    }
+
+    private func buildDailyRange(daysBack: Int?, earliestFallbackDays: Int = 14) -> [HeatmapCell] {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let todayKey = Self.dateParser.string(from: today)
+        let lookup = historyLookup()
+
+        let startDate: Date
+        if let daysBack {
+            startDate = cal.date(byAdding: .day, value: -(max(1, daysBack) - 1), to: today) ?? today
+        } else if let earliestKey = lookup.keys.min(), let parsed = Self.dateParser.date(from: earliestKey) {
+            let minSpanStart = cal.date(byAdding: .day, value: -(earliestFallbackDays - 1), to: today) ?? today
+            startDate = min(cal.startOfDay(for: parsed), minSpanStart)
+        } else {
+            startDate = cal.date(byAdding: .day, value: -(earliestFallbackDays - 1), to: today) ?? today
+        }
+
+        var cells: [HeatmapCell] = []
+        var cursor = startDate
+        var guardDays = 0
+        while cursor <= today && guardDays < 3660 {
+            let key = Self.dateParser.string(from: cursor)
+            let isToday = key == todayKey
+            if let pt = lookup[key] {
+                let v = metric == .usd ? pt.savedUsd : pt.savedTokens
+                cells.append(HeatmapCell(
+                    id: key,
+                    label: isToday ? "Today (\(key))" : pt.shortDateLabel,
+                    value: v,
+                    savedTokens: pt.savedTokens,
+                    savedUsd: pt.savedUsd,
+                    requests: pt.requests,
+                    isCurrent: isToday,
+                    isPlaceholder: false
+                ))
+            } else {
+                let parts = key.split(separator: "-")
+                let shortLabel: String
+                if isToday {
+                    shortLabel = "Today (\(key))"
+                } else if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]), (1...12).contains(m) {
+                    shortLabel = "\(Self.monthAbbrs[m - 1]) \(d)"
+                } else {
+                    shortLabel = key
+                }
+                cells.append(HeatmapCell(
+                    id: key,
+                    label: shortLabel,
+                    value: 0,
+                    savedTokens: 0,
+                    savedUsd: 0,
+                    requests: 0,
+                    isCurrent: isToday,
+                    isPlaceholder: false
+                ))
+            }
+            guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+            guardDays += 1
+        }
+        return cells
+    }
+
+    private func buildWeekColumns(from dayCells: [HeatmapCell]) -> [HeatmapWeekColumn] {
+        guard let firstId = dayCells.first?.id,
+              let firstDate = Self.dateParser.date(from: firstId) else {
+            return []
+        }
+        let cal = Calendar.current
+        let leadingPad = mondayBasedIndex(firstDate, cal: cal)
+        var padded: [HeatmapCell] = (0..<leadingPad).map { i in
+            HeatmapCell(
+                id: "pad-lead-\(i)",
+                label: "",
+                value: 0,
+                savedTokens: 0,
+                savedUsd: 0,
+                requests: 0,
+                isCurrent: false,
+                isPlaceholder: true
+            )
+        }
+        padded.append(contentsOf: dayCells)
+        let trailingPad = (7 - (padded.count % 7)) % 7
+        for i in 0..<trailingPad {
+            padded.append(HeatmapCell(
+                id: "pad-trail-\(i)",
+                label: "",
+                value: 0,
+                savedTokens: 0,
+                savedUsd: 0,
+                requests: 0,
+                isCurrent: false,
+                isPlaceholder: true
+            ))
+        }
+
+        var columns: [HeatmapWeekColumn] = []
+        var prevMonth: Int? = nil
+        for colIdx in stride(from: 0, to: padded.count, by: 7) {
+            let slice = Array(padded[colIdx..<min(colIdx + 7, padded.count)])
+            var monthLabel: String? = nil
+            if let realCell = slice.first(where: { !$0.isPlaceholder }),
+               let d = Self.dateParser.date(from: realCell.id) {
+                let m = cal.component(.month, from: d)
+                if m != prevMonth && (1...12).contains(m) {
+                    monthLabel = Self.monthAbbrs[m - 1]
+                    prevMonth = m
+                }
+            }
+            columns.append(HeatmapWeekColumn(
+                id: slice.first?.id ?? "col-\(colIdx)",
+                monthLabel: monthLabel,
+                cells: slice
+            ))
+        }
+        return columns
+    }
+
+    private func cellColor(for cell: HeatmapCell, maxPos: Double, maxNeg: Double) -> Color {
+        if cell.isPlaceholder {
+            return .clear
+        }
+        if cell.requests == 0 || abs(cell.value) < (metric == .usd ? 1e-6 : 0.5) {
+            return cell.requests > 0 ? theme.controlRail.opacity(1.35) : theme.controlRail
+        }
+        if cell.value > 0 {
+            let ratio = maxPos > 0 ? min(1.0, cell.value / maxPos) : 0.25
+            let alpha: Double = ratio >= 0.72 ? 0.92 : ratio >= 0.42 ? 0.68 : ratio >= 0.16 ? 0.44 : 0.24
+            return theme.live.opacity(alpha)
+        } else {
+            let ratio = maxNeg > 0 ? min(1.0, abs(cell.value) / maxNeg) : 0.25
+            let alpha: Double = ratio >= 0.72 ? 0.92 : ratio >= 0.42 ? 0.68 : ratio >= 0.16 ? 0.44 : 0.24
+            return negColor.opacity(alpha)
+        }
+    }
+
+    @ViewBuilder
+    private func heatmapTile(_ cell: HeatmapCell, size: CGFloat?, maxPos: Double, maxNeg: Double) -> some View {
+        let radius: CGFloat = theme.layout == .instrumentation ? 1.5 : 2.5
+        let isHovered = hoveredCell?.id == cell.id
+        let baseFill = cellColor(for: cell, maxPos: maxPos, maxNeg: maxNeg)
+
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let tile = shape
+            .fill(baseFill)
+            .overlay {
+                if !cell.isPlaceholder && (isHovered || cell.isCurrent) {
+                    shape.strokeBorder(
+                        isHovered ? theme.accent : theme.primaryText.opacity(0.45),
+                        lineWidth: isHovered ? 1.2 : 0.8
+                    )
+                }
+            }
+            .contentShape(Rectangle())
+            .onHover { entering in
+                guard !cell.isPlaceholder else { return }
+                if entering {
+                    hoveredCell = cell
+                } else if hoveredCell?.id == cell.id {
+                    hoveredCell = nil
+                }
+            }
+
+        if let size {
+            tile.frame(width: size, height: size)
+        } else {
+            tile.frame(maxWidth: .infinity)
+        }
+    }
+
+    var body: some View {
+        let cells: [HeatmapCell] = {
+            switch range {
+            case .day: return buildHourlyCells()
+            case .week: return buildDailyRange(daysBack: 7)
+            case .month: return buildDailyRange(daysBack: 30)
+            case .year: return buildDailyRange(daysBack: 365)
+            case .all: return buildDailyRange(daysBack: nil)
+            }
+        }()
+
+        let activeCells = cells.filter { !$0.isPlaceholder }
+        let values = activeCells.map(\.value)
+        let maxPos = max(metric == .usd ? 0.001 : 1.0, values.max() ?? 0)
+        let maxNeg = max(metric == .usd ? 0.001 : 1.0, -(values.min() ?? 0))
+        let totalWtd = activeCells.reduce(0.0) { $0 + $1.savedTokens }
+        let totalUsd = activeCells.reduce(0.0) { $0 + $1.savedUsd }
+        let totalReqs = activeCells.reduce(0) { $0 + $1.requests }
+
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .center, spacing: 6) {
+                if let cell = hoveredCell {
+                    let isNeg = cell.value < 0
+                    let valText = "\(Fmt.savingsTokens(cell.savedTokens)) · \(Fmt.savingsUsd(cell.savedUsd))"
+                    Text("\(cell.label) · \(cell.requests) req · \(valText)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(isNeg ? negColor : theme.primaryText)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    let netVal = metric == .usd ? totalUsd : totalWtd
+                    let netColor = netVal < 0 ? negColor : theme.secondaryText
+                    Text("\(range.rawValue): \(Fmt.savingsTokens(totalWtd)) · \(Fmt.savingsUsd(totalUsd)) (\(totalReqs) req)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(netColor)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 1) {
+                    ForEach(HeatmapRange.allCases) { r in
+                        let active = range == r
+                        Button {
+                            hoveredCell = nil
+                            withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                                range = r
+                            }
+                        } label: {
+                            Text(r.rawValue)
+                                .font(.system(size: 9, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background {
+                                    if active {
+                                        RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                            .fill(theme.controlPill)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                                    .strokeBorder(theme.hairline, lineWidth: 0.5)
+                                            )
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? [.isSelected] : [])
+                    }
+                }
+                .padding(1.5)
+                .background(
+                    theme.controlRail,
+                    in: RoundedRectangle(cornerRadius: max(3.5, theme.badgeRadius + 1), style: .continuous)
+                )
+            }
+
+            switch range {
+            case .day:
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 3) {
+                        ForEach(Array(cells.prefix(12))) { cell in
+                            heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
+                                .frame(height: 16)
+                        }
+                    }
+                    HStack(spacing: 3) {
+                        ForEach(Array(cells.dropFirst(12))) { cell in
+                            heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
+                                .frame(height: 16)
+                        }
+                    }
+                    HStack {
+                        Text("00h")
+                        Spacer()
+                        Text("06h")
+                        Spacer()
+                        Text("12h")
+                        Spacer()
+                        Text("18h")
+                        Spacer()
+                        Text("23h")
+                    }
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(theme.tertiaryText)
+                }
+
+            case .week:
+                HStack(spacing: 4) {
+                    ForEach(cells) { cell in
+                        VStack(spacing: 2) {
+                            heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
+                                .frame(height: 24)
+                            Text(cell.isCurrent ? "Today" : cell.label)
+                                .font(.system(size: 8.5, weight: cell.isCurrent ? .semibold : .regular))
+                                .foregroundStyle(cell.isCurrent ? theme.primaryText : theme.tertiaryText)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+
+            case .month:
+                let cols = buildWeekColumns(from: cells)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 3) {
+                        ForEach(Array(Self.weekdayHeader.enumerated()), id: \.offset) { _, wd in
+                            Text(wd)
+                                .font(.system(size: 8.5, design: .monospaced))
+                                .foregroundStyle(theme.tertiaryText)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    ForEach(Array(cols.enumerated()), id: \.element.id) { _, week in
+                        HStack(spacing: 3) {
+                            ForEach(week.cells) { cell in
+                                heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
+                                    .frame(height: 14)
+                            }
+                        }
+                    }
+                }
+
+            case .year, .all:
+                let cols = buildWeekColumns(from: cells)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .bottom, spacing: 2.5) {
+                            ForEach(cols) { week in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(week.monthLabel ?? " ")
+                                        .font(.system(size: 8, design: .monospaced))
+                                        .foregroundStyle(theme.tertiaryText)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .frame(width: 9, alignment: .leading)
+                                    VStack(spacing: 2) {
+                                        ForEach(week.cells) { cell in
+                                            heatmapTile(cell, size: 9, maxPos: maxPos, maxNeg: maxNeg)
+                                        }
+                                    }
+                                }
+                                .id(week.id)
+                            }
+                        }
+                        .padding(.vertical, 1)
+                    }
+                    .onAppear {
+                        if let lastId = cols.last?.id {
+                            proxy.scrollTo(lastId, anchor: .trailing)
+                        }
+                    }
+                    .onChange(of: range) { _, _ in
+                        if let lastId = cols.last?.id {
+                            proxy.scrollTo(lastId, anchor: .trailing)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 4) {
+                Text(range == .day ? "24h today (local)" : "\(activeCells.first?.label ?? "") → Today")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(theme.tertiaryText)
+                Spacer()
+                Text("Cost")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(negColor.opacity(0.85))
+                HStack(spacing: 2) {
+                    ForEach([0.85, 0.55, 0.3], id: \.self) { a in
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(negColor.opacity(a))
+                            .frame(width: 7, height: 7)
+                    }
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(theme.controlRail)
+                        .frame(width: 7, height: 7)
+                    ForEach([0.3, 0.55, 0.85], id: \.self) { a in
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(theme.live.opacity(a))
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                Text("Saved")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(theme.live)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .onDisappear {
+            hoveredCell = nil
         }
     }
 }

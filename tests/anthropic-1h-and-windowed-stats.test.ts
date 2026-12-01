@@ -233,4 +233,125 @@ describe('Google Gemini immutablePrefixHygiene guard', () => {
     );
     expect(defaultGoogle.info.textHygieneStages ?? []).not.toContain('immutable_prefix');
   });
+
+  it('preserves consecutive/odd Google turn roles without collapsing messages[1] across turns', async () => {
+    resetSessionState();
+    resetGlobalPrefixTape();
+    resetGooglePrefixDigests();
+    const { recordOutboundPrefixChange } = await import('../src/core/prefix-attribution.js');
+
+    const baseContents = [
+      { role: 'user', parts: [{ text: 'First prompt context '.repeat(30) }] },
+      { role: 'user', parts: [{ text: 'Second consecutive user message '.repeat(25) }] },
+      { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'a.ts' } }, thoughtSignature: 'sig_1' }] },
+      { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { output: 'line\n'.repeat(120) } } }] },
+    ];
+
+    const turn1In = enc({
+      systemInstruction: { parts: [{ text: 'System policy '.repeat(25) }] },
+      contents: baseContents,
+    });
+    const turn1Out = await transformGoogleGenerateContent(turn1In, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+    });
+    const out1Obj = JSON.parse(new TextDecoder().decode(turn1Out.body)) as { contents: Array<{ role: string }> };
+    // Must not merge the two leading user turns into one turn or shift message count.
+    expect(out1Obj.contents).toHaveLength(4);
+    expect(out1Obj.contents[0]?.role).toBe('user');
+    expect(out1Obj.contents[1]?.role).toBe('user');
+
+    recordOutboundPrefixChange({
+      sessionKey: turn1Out.info.firstUserSha8,
+      threadKey: turn1Out.info.firstUserSha8,
+      wire: 'google',
+      inbound: turn1In,
+      outbound: turn1Out.body,
+    });
+
+    // Turn 2 appends model + user tool result without altering historical contents[0..3]
+    const turn2In = enc({
+      systemInstruction: { parts: [{ text: 'System policy '.repeat(25) }] },
+      contents: [
+        ...baseContents,
+        { role: 'model', parts: [{ functionCall: { name: 'run_cmd', args: { cmd: 'ls' } }, thoughtSignature: 'sig_2' }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'run_cmd', response: { output: 'ok\n'.repeat(120) } } }] },
+      ],
+    });
+    const turn2Out = await transformGoogleGenerateContent(turn2In, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+    });
+    const attr2 = recordOutboundPrefixChange({
+      sessionKey: turn2Out.info.firstUserSha8,
+      threadKey: turn2Out.info.firstUserSha8,
+      wire: 'google',
+      inbound: turn2In,
+      outbound: turn2Out.body,
+    });
+    expect(attr2.attribution).toBe('none');
+  });
+
+  it('always replays already-sealed Stage-2 slots even if transformBudgetMs is tiny and skips speculative mmu_hydrate under immutablePrefixHygiene', async () => {
+    resetSessionState();
+    resetGlobalPrefixTape();
+    resetGooglePrefixDigests();
+
+    const noisyLog = Array.from(
+      { length: 80 },
+      (_, i) => `2026-11-30T14:00:${String(i).padStart(2, '0')}Z INFO worker step=${i} alphaTokenBeta cache_status=ok\r\x1b[32m`,
+    ).join('\n');
+
+    const skillBlock =
+      'Available skills:\n' +
+      Array.from({ length: 14 }, (_, i) => `- skill-num-${i} (/tmp/s${i}/SKILL.md): handles task ${i} ` + 'detail '.repeat(25)).join('\n');
+
+    const turn1 = enc({
+      systemInstruction: { parts: [{ text: skillBlock }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Fix worker alphaTokenBeta step carefully '.repeat(10) }] },
+        { role: 'model', parts: [{ functionCall: { name: 'run_cmd', args: { cmd: 'run' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'run_cmd', response: { output: noisyLog } } }] },
+      ],
+    });
+    const out1 = await transformGoogleGenerateContent(turn1, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+      transformBudgetMs: 500,
+    });
+    expect(out1.info.textHygieneStages ?? []).not.toContain('mmu_hydrate');
+    const out1Obj = JSON.parse(new TextDecoder().decode(out1.body)) as { contents: Array<{ parts: Array<{ functionResponse?: { response?: { output?: string } } }> }> };
+    const compressedHistoricalOut = out1Obj.contents[2]?.parts[0]?.functionResponse?.response?.output;
+    expect(compressedHistoricalOut).toBeDefined();
+    expect(compressedHistoricalOut!.length).toBeLessThan(noisyLog.length);
+
+    // Turn 2 with a 0.001ms budget: budget immediately expires, yet the already-sealed
+    // Stage-2 slot at contents[2] MUST still replay identically so the prefix never shifts.
+    const turn2 = enc({
+      systemInstruction: { parts: [{ text: skillBlock }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Fix worker alphaTokenBeta step carefully '.repeat(10) }] },
+        { role: 'model', parts: [{ functionCall: { name: 'run_cmd', args: { cmd: 'run' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'run_cmd', response: { output: noisyLog } } }] },
+        { role: 'model', parts: [{ text: 'Checking alphaTokenBeta output.' }] },
+        { role: 'user', parts: [{ text: 'Also check alphaTokenBeta errors' }] },
+      ],
+    });
+    const out2 = await transformGoogleGenerateContent(turn2, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+      transformBudgetMs: 0.001,
+    });
+    const out2Obj = JSON.parse(new TextDecoder().decode(out2.body)) as { contents: Array<{ parts: Array<{ functionResponse?: { response?: { output?: string } } }> }> };
+    expect(out2Obj.contents[2]?.parts[0]?.functionResponse?.response?.output).toBe(compressedHistoricalOut);
+    expect(out2.info.textHygieneStages ?? []).not.toContain('mmu_hydrate');
+  });
 });

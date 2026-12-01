@@ -167,6 +167,7 @@ final class DaemonController: ObservableObject {
     @Published var selectedTab: PopoverTab = .activity
     @Published var heroScope: HeroScope = .lifetime
     @Published var dailyMetric: DailyChartMetric = .tokens
+    @Published var heatmapRange: HeatmapRange = .month
     @Published var modelStatsScope: ModelStatsScope = .sevenDays
 
     // Live daemon state
