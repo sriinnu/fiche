@@ -314,6 +314,53 @@ describe('planSelfHeal state machine', () => {
     );
     expect(passed.action).toBe('soak_passed');
 
+    const soakBusyDeferred = planSelfHeal(
+      basePlanInput({
+        cliVersion: '0.20.2',
+        daemonVersion: null,
+        daemonRunning: false,
+        launchdProcessRunning: true,
+        launchdPid: 4242,
+        state: soakedState,
+        nowMs: 1_700_000_030_000,
+      }),
+    );
+    expect(soakBusyDeferred.action).toBe('defer_busy');
+
+    const soakWedgedRollback = planSelfHeal(
+      basePlanInput({
+        cliVersion: '0.20.2',
+        daemonVersion: null,
+        daemonRunning: false,
+        launchdProcessRunning: true,
+        launchdPid: 4242,
+        state: {
+          ...soakedState,
+          consecutiveBusyTimeouts: 2,
+          busySinceMs: 1_700_000_000_000,
+        },
+        nowMs: 1_700_000_070_000,
+      }),
+    );
+    expect(soakWedgedRollback.action).toBe('rollback_required');
+
+    const wedgedHealEscalation = planSelfHeal(
+      basePlanInput({
+        cliVersion: '0.21.2',
+        daemonVersion: null,
+        daemonRunning: false,
+        launchdProcessRunning: true,
+        launchdPid: 4242,
+        state: {
+          ...emptySelfHealState('stable'),
+          consecutiveBusyTimeouts: 2,
+          busySinceMs: 1_700_000_000_000,
+        },
+        nowMs: 1_700_000_070_000,
+      }),
+    );
+    expect(wedgedHealEscalation.action).toBe('local_heal');
+
     const crashed = planSelfHeal(
       basePlanInput({
         cliVersion: '0.20.2',

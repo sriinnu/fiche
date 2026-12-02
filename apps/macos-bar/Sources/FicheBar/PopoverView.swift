@@ -4037,13 +4037,19 @@ private struct SavingsHeatmapView: View {
     @Binding var range: HeatmapRange
     @Binding var metric: DailyChartMetric
     let theme: Theme
-    @State private var hoveredCell: HeatmapCell? = nil
+    @State private var hoveredCellId: String? = nil
+
+    private static var gregorianCal: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        return cal
+    }
 
     private static let dateParser: DateFormatter = {
         let df = DateFormatter()
         df.calendar = Calendar(identifier: .gregorian)
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = .current
+        df.timeZone = .autoupdatingCurrent
         df.dateFormat = "yyyy-MM-dd"
         return df
     }()
@@ -4062,8 +4068,8 @@ private struct SavingsHeatmapView: View {
     }
 
     private func buildHourlyCells() -> [HeatmapCell] {
-        let currentHour = Calendar.current.component(.hour, from: Date())
-        let byHour = Dictionary(uniqueKeysWithValues: (stats?.hourlyToday ?? []).map { ($0.hour, $0) })
+        let currentHour = Self.gregorianCal.component(.hour, from: Date())
+        let byHour = Dictionary((stats?.hourlyToday ?? []).map { ($0.hour, $0) }, uniquingKeysWith: { _, latest in latest })
         return (0..<24).map { h in
             if let pt = byHour[h] {
                 let v = metric == .usd ? pt.savedUsd : pt.savedTokens
@@ -4094,16 +4100,20 @@ private struct SavingsHeatmapView: View {
     private func historyLookup() -> [String: DailySavingsPoint] {
         var map: [String: DailySavingsPoint] = [:]
         for p in (stats?.daily ?? []) {
-            map[p.date] = p
+            if !p.date.isEmpty {
+                map[p.date] = p
+            }
         }
         for p in (stats?.dailyHistory ?? []) {
-            map[p.date] = p
+            if !p.date.isEmpty {
+                map[p.date] = p
+            }
         }
         return map
     }
 
     private func buildDailyRange(daysBack: Int?, earliestFallbackDays: Int = 14) -> [HeatmapCell] {
-        let cal = Calendar.current
+        let cal = Self.gregorianCal
         let today = cal.startOfDay(for: Date())
         let todayKey = Self.dateParser.string(from: today)
         let lookup = historyLookup()
@@ -4111,7 +4121,7 @@ private struct SavingsHeatmapView: View {
         let startDate: Date
         if let daysBack {
             startDate = cal.date(byAdding: .day, value: -(max(1, daysBack) - 1), to: today) ?? today
-        } else if let earliestKey = lookup.keys.min(), let parsed = Self.dateParser.date(from: earliestKey) {
+        } else if let parsed = lookup.keys.compactMap({ Self.dateParser.date(from: $0) }).min() {
             let minSpanStart = cal.date(byAdding: .day, value: -(earliestFallbackDays - 1), to: today) ?? today
             startDate = min(cal.startOfDay(for: parsed), minSpanStart)
         } else {
@@ -4169,7 +4179,7 @@ private struct SavingsHeatmapView: View {
               let firstDate = Self.dateParser.date(from: firstId) else {
             return []
         }
-        let cal = Calendar.current
+        let cal = Self.gregorianCal
         let leadingPad = mondayBasedIndex(firstDate, cal: cal)
         var padded: [HeatmapCell] = (0..<leadingPad).map { i in
             HeatmapCell(
@@ -4200,15 +4210,30 @@ private struct SavingsHeatmapView: View {
 
         var columns: [HeatmapWeekColumn] = []
         var prevMonth: Int? = nil
+        var lastLabelCol: Int? = nil
         for colIdx in stride(from: 0, to: padded.count, by: 7) {
+            let weekPos = colIdx / 7
             let slice = Array(padded[colIdx..<min(colIdx + 7, padded.count)])
             var monthLabel: String? = nil
-            if let realCell = slice.first(where: { !$0.isPlaceholder }),
-               let d = Self.dateParser.date(from: realCell.id) {
-                let m = cal.component(.month, from: d)
-                if m != prevMonth && (1...12).contains(m) {
+            let realDates: [Date] = slice.compactMap { c in
+                guard !c.isPlaceholder else { return nil }
+                return Self.dateParser.date(from: c.id)
+            }
+            if weekPos == 0, let firstReal = realDates.first {
+                let m = cal.component(.month, from: firstReal)
+                if (1...12).contains(m) {
                     monthLabel = Self.monthAbbrs[m - 1]
                     prevMonth = m
+                    lastLabelCol = weekPos
+                }
+            } else if let monthStart = realDates.first(where: { cal.component(.day, from: $0) == 1 }) {
+                let m = cal.component(.month, from: monthStart)
+                if m != prevMonth && (1...12).contains(m) {
+                    prevMonth = m
+                    if lastLabelCol == nil || weekPos - lastLabelCol! >= 2 {
+                        monthLabel = Self.monthAbbrs[m - 1]
+                        lastLabelCol = weekPos
+                    }
                 }
             }
             columns.append(HeatmapWeekColumn(
@@ -4225,7 +4250,7 @@ private struct SavingsHeatmapView: View {
             return .clear
         }
         if cell.requests == 0 || abs(cell.value) < (metric == .usd ? 1e-6 : 0.5) {
-            return cell.requests > 0 ? theme.controlRail.opacity(1.35) : theme.controlRail
+            return cell.requests > 0 ? theme.secondaryText.opacity(0.28) : theme.controlRail
         }
         if cell.value > 0 {
             let ratio = maxPos > 0 ? min(1.0, cell.value / maxPos) : 0.25
@@ -4241,7 +4266,7 @@ private struct SavingsHeatmapView: View {
     @ViewBuilder
     private func heatmapTile(_ cell: HeatmapCell, size: CGFloat?, maxPos: Double, maxNeg: Double) -> some View {
         let radius: CGFloat = theme.layout == .instrumentation ? 1.5 : 2.5
-        let isHovered = hoveredCell?.id == cell.id
+        let isHovered = hoveredCellId == cell.id
         let baseFill = cellColor(for: cell, maxPos: maxPos, maxNeg: maxNeg)
 
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -4259,9 +4284,9 @@ private struct SavingsHeatmapView: View {
             .onHover { entering in
                 guard !cell.isPlaceholder else { return }
                 if entering {
-                    hoveredCell = cell
-                } else if hoveredCell?.id == cell.id {
-                    hoveredCell = nil
+                    hoveredCellId = cell.id
+                } else if hoveredCellId == cell.id {
+                    hoveredCellId = nil
                 }
             }
 
@@ -4284,6 +4309,7 @@ private struct SavingsHeatmapView: View {
         }()
 
         let activeCells = cells.filter { !$0.isPlaceholder }
+        let hoveredCell = hoveredCellId.flatMap { id in activeCells.first(where: { $0.id == id }) }
         let values = activeCells.map(\.value)
         let maxPos = max(metric == .usd ? 0.001 : 1.0, values.max() ?? 0)
         let maxNeg = max(metric == .usd ? 0.001 : 1.0, -(values.min() ?? 0))
@@ -4291,8 +4317,51 @@ private struct SavingsHeatmapView: View {
         let totalUsd = activeCells.reduce(0.0) { $0 + $1.savedUsd }
         let totalReqs = activeCells.reduce(0) { $0 + $1.requests }
 
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .center, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(range == .day ? "24h Today" : "Savings (\(range.rawValue))")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.tertiaryText)
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 1) {
+                        ForEach(HeatmapRange.allCases) { r in
+                            let active = range == r
+                            Button {
+                                hoveredCellId = nil
+                                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                                    range = r
+                                }
+                            } label: {
+                                Text(r.rawValue)
+                                    .font(.system(size: 9, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background {
+                                        if active {
+                                            RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                                .fill(theme.controlPill)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                                        .strokeBorder(theme.hairline, lineWidth: 0.5)
+                                                )
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(active ? [.isSelected] : [])
+                        }
+                    }
+                    .padding(1.5)
+                    .background(
+                        theme.controlRail,
+                        in: RoundedRectangle(cornerRadius: max(3.5, theme.badgeRadius + 1), style: .continuous)
+                    )
+                }
+
                 if let cell = hoveredCell {
                     let isNeg = cell.value < 0
                     let valText = "\(Fmt.savingsTokens(cell.savedTokens)) · \(Fmt.savingsUsd(cell.savedUsd))"
@@ -4305,78 +4374,50 @@ private struct SavingsHeatmapView: View {
                 } else {
                     let netVal = metric == .usd ? totalUsd : totalWtd
                     let netColor = netVal < 0 ? negColor : theme.secondaryText
-                    Text("\(range.rawValue): \(Fmt.savingsTokens(totalWtd)) · \(Fmt.savingsUsd(totalUsd)) (\(totalReqs) req)")
+                    Text("\(Fmt.savingsTokens(totalWtd)) · \(Fmt.savingsUsd(totalUsd)) (\(totalReqs) req)")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(netColor)
                         .monospacedDigit()
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 1) {
-                    ForEach(HeatmapRange.allCases) { r in
-                        let active = range == r
-                        Button {
-                            hoveredCell = nil
-                            withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
-                                range = r
-                            }
-                        } label: {
-                            Text(r.rawValue)
-                                .font(.system(size: 9, weight: active ? .semibold : .medium))
-                                .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background {
-                                    if active {
-                                        RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
-                                            .fill(theme.controlPill)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
-                                                    .strokeBorder(theme.hairline, lineWidth: 0.5)
-                                            )
-                                    }
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(active ? [.isSelected] : [])
-                    }
-                }
-                .padding(1.5)
-                .background(
-                    theme.controlRail,
-                    in: RoundedRectangle(cornerRadius: max(3.5, theme.badgeRadius + 1), style: .continuous)
-                )
             }
 
             switch range {
             case .day:
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 3) {
+                        Text("00h")
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .foregroundStyle(theme.tertiaryText)
+                            .frame(width: 22, alignment: .leading)
                         ForEach(Array(cells.prefix(12))) { cell in
                             heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
                                 .frame(height: 16)
                         }
                     }
                     HStack(spacing: 3) {
+                        Text("12h")
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .foregroundStyle(theme.tertiaryText)
+                            .frame(width: 22, alignment: .leading)
                         ForEach(Array(cells.dropFirst(12))) { cell in
                             heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
                                 .frame(height: 16)
                         }
                     }
                     HStack {
-                        Text("00h")
+                        Text("00/12")
                         Spacer()
-                        Text("06h")
+                        Text("03/15")
                         Spacer()
-                        Text("12h")
+                        Text("06/18")
                         Spacer()
-                        Text("18h")
+                        Text("09/21")
                         Spacer()
-                        Text("23h")
+                        Text("11/23")
                     }
+                    .padding(.leading, 25)
                     .font(.system(size: 8.5, design: .monospaced))
                     .foregroundStyle(theme.tertiaryText)
                 }
@@ -4440,6 +4481,7 @@ private struct SavingsHeatmapView: View {
                                 .id(week.id)
                             }
                         }
+                        .padding(.trailing, 14)
                         .padding(.vertical, 1)
                     }
                     .onAppear {
@@ -4449,6 +4491,11 @@ private struct SavingsHeatmapView: View {
                     }
                     .onChange(of: range) { _, _ in
                         if let lastId = cols.last?.id {
+                            proxy.scrollTo(lastId, anchor: .trailing)
+                        }
+                    }
+                    .onChange(of: cols.last?.id) { _, lastId in
+                        if let lastId {
                             proxy.scrollTo(lastId, anchor: .trailing)
                         }
                     }
@@ -4486,7 +4533,7 @@ private struct SavingsHeatmapView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .onDisappear {
-            hoveredCell = nil
+            hoveredCellId = nil
         }
     }
 }

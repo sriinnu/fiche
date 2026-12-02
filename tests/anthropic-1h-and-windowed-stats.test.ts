@@ -354,4 +354,97 @@ describe('Google Gemini immutablePrefixHygiene guard', () => {
     expect(out2Obj.contents[2]?.parts[0]?.functionResponse?.response?.output).toBe(compressedHistoricalOut);
     expect(out2.info.textHygieneStages ?? []).not.toContain('mmu_hydrate');
   });
+
+  it('disables Stage-5 mmu_hydrate under immutablePrefixHygiene even with pg_<hex>, updates stub copy, and freezes Turn-1 skipped tscg', async () => {
+    resetSessionState();
+    resetGlobalPrefixTape();
+    resetGooglePrefixDigests();
+
+    const skillBlock =
+      'Available skills:\n' +
+      Array.from({ length: 14 }, (_, i) => `- skill-num-${i} (/tmp/s${i}/SKILL.md): handles task ${i} ` + 'detail '.repeat(25)).join('\n');
+
+    const turn1 = enc({
+      systemInstruction: { parts: [{ text: skillBlock }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Check skill-num-12 details please '.repeat(8) }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'a.txt' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { output: 'line '.repeat(120) } } }] },
+      ],
+    });
+    const out1 = await transformGoogleGenerateContent(turn1, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+      transformBudgetMs: 500,
+    });
+    const out1Obj = JSON.parse(new TextDecoder().decode(out1.body)) as {
+      systemInstruction?: { parts?: Array<{ text?: string }> };
+    };
+    const sysText = out1Obj.systemInstruction?.parts?.[0]?.text ?? '';
+    expect(sysText).toContain('call page_in to hydrate');
+    expect(sysText).not.toContain('mention name to auto-hydrate');
+
+    const pgMatch = sysText.match(/\[(pg_[0-9a-f]{8,16})\]/);
+    expect(pgMatch).not.toBeNull();
+    const pgId = pgMatch![1]!;
+
+    // Turn 2 explicitly mentions pg_<hex>; immutablePrefixHygiene MUST NOT mutate trailing user text with [fiche vm-hydrate].
+    const turn2 = enc({
+      systemInstruction: { parts: [{ text: skillBlock }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Check skill-num-12 details please '.repeat(8) }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'a.txt' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { output: 'line '.repeat(120) } } }] },
+        { role: 'model', parts: [{ text: 'Checking skill.' }] },
+        { role: 'user', parts: [{ text: `Referencing ${pgId} and skill-num-12 now` }] },
+      ],
+    });
+    const out2 = await transformGoogleGenerateContent(turn2, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+      transformBudgetMs: 500,
+    });
+    expect(out2.info.textHygieneStages ?? []).not.toContain('mmu_hydrate');
+    const out2Obj = JSON.parse(new TextDecoder().decode(out2.body)) as { contents: Array<{ parts: Array<{ text?: string }> }> };
+    expect(out2Obj.contents[4]?.parts[0]?.text).toBe(`Referencing ${pgId} and skill-num-12 now`);
+
+    // Fresh session where Turn 1 hits budget before tscg -> Turn 2 with generous budget MUST keep tscg skipped for prefix stability.
+    resetSessionState();
+    resetGlobalPrefixTape();
+    resetGooglePrefixDigests();
+    const tscgPayload = Array.from({ length: 6 }, (_, i) => `You MUST follow safety rule ${i}: ` + 'verify every invariant carefully before proceeding. '.repeat(8)).join('\n');
+    const t1 = enc({
+      systemInstruction: { parts: [{ text: tscgPayload }] },
+      contents: [{ role: 'user', parts: [{ text: 'Freeze static tscg skip session test ' + 'x'.repeat(240) }] }],
+    });
+    const r1 = await transformGoogleGenerateContent(t1, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+      transformBudgetMs: 0.0001,
+    });
+    expect(r1.info.textHygieneStages ?? []).not.toContain('tscg');
+
+    const t2 = enc({
+      systemInstruction: { parts: [{ text: tscgPayload }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Freeze static tscg skip session test ' + 'x'.repeat(240) }] },
+        { role: 'model', parts: [{ text: 'ok' }] },
+        { role: 'user', parts: [{ text: 'follow up' }] },
+      ],
+    });
+    const r2 = await transformGoogleGenerateContent(t2, 'gemini-4-hydrogen-high', {
+      compress: true,
+      imageCompress: false,
+      textHygiene: 'on',
+      immutablePrefixHygiene: true,
+      transformBudgetMs: 500,
+    });
+    expect(r2.info.textHygieneStages ?? []).not.toContain('tscg');
+  });
 });

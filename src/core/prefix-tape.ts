@@ -52,6 +52,8 @@ export interface Stage2MemoEntry {
   readonly text: string;
   readonly changed: boolean;
   readonly stages: readonly string[];
+  readonly savedTokens?: number;
+  readonly savedTokensCharEstimated?: boolean;
 }
 
 export interface CommittedSlotSeal {

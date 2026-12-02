@@ -3804,6 +3804,7 @@ export interface LinkSessionSkillsInput {
   readonly minSkills?: number;
   readonly alwaysKeep?: readonly string[];
   readonly workspaceHints?: readonly string[];
+  readonly immutablePrefix?: boolean;
 }
 
 export interface LinkSessionSkillsResult {
@@ -4028,7 +4029,10 @@ export function linkSessionSkills(input: LinkSessionSkillsInput): LinkSessionSki
     } else {
       const pgId = pageIdForText(entry.rawEntry);
       stubbedEntries.push({ entry, pageId: pgId });
-      outLines.push(`- ${entry.name} [${pgId}] (stubbed; mention name to auto-hydrate)`);
+      const hint = input.immutablePrefix
+        ? 'stubbed; call page_in to hydrate'
+        : 'stubbed; mention name to auto-hydrate';
+      outLines.push(`- ${entry.name} [${pgId}] (${hint})`);
     }
     i = entry.endLine;
   }

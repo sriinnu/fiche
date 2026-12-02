@@ -1944,14 +1944,18 @@ Usage:
     const health = dryRun ? null : await fetchHealth(port, 5_000);
     const daemonVersion = typeof health?.version === 'string' ? health.version : null;
     const daemonRunning = Boolean(health);
+    const nowMs = Date.now();
+    if (daemonRunning && !dryRun && ((state.consecutiveBusyTimeouts ?? 0) > 0 || state.busySinceMs != null)) {
+      state = { ...state, consecutiveBusyTimeouts: 0, busySinceMs: null };
+      saveSelfHealState(statePath, state);
+    }
     let launchdProcessRunning = false;
     let launchdPid: number | null = null;
     if (!daemonRunning && plistInstalled && !dryRun && process.platform === 'darwin') {
-      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-      const printRes = runLaunchctl(['print', `gui/${uid}/${serviceLabel}`], dryRun);
+      const printRes = runLaunchctl(['print', serviceTarget], dryRun);
       if (printRes.status === 0) {
-        const stateMatch = printRes.stdout.match(/^\s*state\s*=\s*(\S+)/m);
-        const pidMatch = printRes.stdout.match(/^\s*pid\s*=\s*(\d+)/m);
+        const stateMatch = printRes.stdout.match(/^\tstate\s*=\s*(\S+)/m) ?? printRes.stdout.match(/^\s*state\s*=\s*(\S+)/m);
+        const pidMatch = printRes.stdout.match(/^\tpid\s*=\s*(\d+)/m) ?? printRes.stdout.match(/^\s*pid\s*=\s*(\d+)/m);
         const parsedPid = pidMatch ? Number(pidMatch[1]) : NaN;
         if (stateMatch?.[1] === 'running' && Number.isSafeInteger(parsedPid) && parsedPid > 1) {
           launchdProcessRunning = true;
@@ -2003,6 +2007,7 @@ Usage:
       serviceIssues: assessment.issues,
       remoteLatestVersion,
       state,
+      nowMs,
     });
 
     const emitSelfHeal = (
@@ -2042,8 +2047,18 @@ Usage:
       return emitSelfHeal(true, plan.action, plan.reason);
     }
 
+    if (plan.action === 'defer_busy') {
+      state = {
+        ...state,
+        consecutiveBusyTimeouts: (state.consecutiveBusyTimeouts ?? 0) + 1,
+        busySinceMs: state.busySinceMs ?? nowMs,
+      };
+      saveSelfHealState(statePath, state);
+      return emitSelfHeal(true, 'defer_busy', plan.reason);
+    }
+
     if (plan.action === 'soak_passed') {
-      state = { ...state, pendingSoak: null };
+      state = { ...state, pendingSoak: null, consecutiveBusyTimeouts: 0, busySinceMs: null };
       saveSelfHealState(statePath, state);
       return emitSelfHeal(true, 'soak_passed', plan.reason);
     }
@@ -2052,7 +2067,7 @@ Usage:
       const soakedVer = state.pendingSoak!.version;
       const prevPlistXml = state.pendingSoak!.previousPlistXml;
       state = recordQuarantine(state, soakedVer, plan.reason);
-      state = { ...state, pendingSoak: null };
+      state = { ...state, pendingSoak: null, consecutiveBusyTimeouts: 0, busySinceMs: null };
       if (prevPlistXml) {
         fs.mkdirSync(path.dirname(plistPath), { recursive: true });
         atomicWriteFileSync(plistPath, prevPlistXml, { mode: 0o600, dirMode: 0o755, fsync: true });
@@ -2147,6 +2162,8 @@ Usage:
       ...state,
       lastHealedAt: new Date().toISOString(),
       lastHealedVersion: targetVersion,
+      consecutiveBusyTimeouts: 0,
+      busySinceMs: null,
       pendingSoak: {
         version: targetVersion,
         previousVersion: daemonVersion,
@@ -3602,7 +3619,7 @@ async function main(): Promise<void> {
       code === 'UND_ERR_INFO' &&
       (msg.includes('socket idle timeout') || stack.includes('onHttp2SessionIdleTimeout'))
     ) {
-      console.error('[fiche] warning: suppressed non-fatal undici HTTP/2 idle-timeout stream error (UND_ERR_INFO)');
+      console.error(`[${new Date().toISOString()}] [fiche] warning: suppressed non-fatal undici HTTP/2 idle-timeout stream error (UND_ERR_INFO)`);
       return;
     }
     console.error('[fiche] uncaught exception:', err);
@@ -3809,6 +3826,9 @@ async function main(): Promise<void> {
     onRequest: (e) => {
       const task = (async () => {
         try {
+          // Stamp one shared epoch-ms timestamp before updating the in-memory
+          // dashboard or writing JSONL so midnight-crossing requests agree everywhere.
+          if (e.ts === undefined) e.ts = Date.now();
           // Feed the dashboard BEFORE tracker.emit — toTrackEvent strips
           // info.firstImagePng, so capturing has to happen on the raw event.
           dashboard.update(e);

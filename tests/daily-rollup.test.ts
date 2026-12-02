@@ -2,7 +2,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { TrackEvent } from '../src/core/tracker.js';
+import type { ProxyEvent } from '../src/core/proxy.js';
+import { toTrackEvent, type TrackEvent } from '../src/core/tracker.js';
 import { DashboardState } from '../src/dashboard.js';
 import type { StatsPayload } from '../src/dashboard/types.js';
 import { loadDailyRollupFile, rollupPathForEventsFile } from '../src/daily-rollup.js';
@@ -113,7 +114,9 @@ describe('Immutable Daily Rollup Relay', () => {
     const fd = fs.openSync(eventsFile, 'r+');
     try {
       const filler = Buffer.alloc(Buffer.byteLength(pastBytes, 'utf8'), 'X');
-      // Put newlines periodically to keep buffer harmless; completely non-JSON content.
+      // Keep the terminating newline at the end of pastBytes so today's first line
+      // remains on a valid JSONL line boundary.
+      if (filler.length > 0) filler[filler.length - 1] = 0x0a;
       fs.writeSync(fd, filler, 0, filler.length, 0);
     } finally {
       fs.closeSync(fd);
@@ -211,5 +214,144 @@ describe('Immutable Daily Rollup Relay', () => {
     expect(statsAfter.rollup_relay?.live_date).toBe('2026-12-01');
     expect(statsAfter.hourly_today?.every((h) => h.requests === 0)).toBe(true);
     expect(statsAfter.requests).toBe(1);
+  });
+
+  it('survives events.jsonl log rotation with a new inode without losing older sealed days', async () => {
+    const eventsFile = makeTempEventsFile();
+    const rollupFile = rollupPathForEventsFile(eventsFile);
+    const oldEvents = [
+      makeGoogleEvent(localDayStartMs(5, 10, 0), 'rot-d5', 4_000),
+      makeGoogleEvent(localDayStartMs(4, 11, 0), 'rot-d4', 4_500),
+      makeGoogleEvent(localDayStartMs(1, 15, 0), 'rot-d1', 3_000),
+      makeGoogleEvent(localDayStartMs(0, 9, 0), 'rot-today', 2_000),
+    ];
+    fs.writeFileSync(eventsFile, oldEvents.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    const first = new DashboardState();
+    await first.replay(eventsFile);
+    const expectedStats = (await first.serveStats().json()) as StatsPayload;
+    expect(expectedStats.rollup_relay?.sealed_days).toBe(3);
+
+    // Simulate multiple rotations: old sealed days are gone from both events.jsonl and .1,
+    // and events.jsonl is recreated with a brand new inode containing today's events.
+    const rotatedTmp = `${eventsFile}.new`;
+    fs.writeFileSync(rotatedTmp, `${JSON.stringify(oldEvents[3])}\n`, 'utf8');
+    fs.unlinkSync(eventsFile);
+    fs.renameSync(rotatedTmp, eventsFile);
+
+    const afterRotation = new DashboardState();
+    await afterRotation.replay(eventsFile);
+    const afterStats = (await afterRotation.serveStats().json()) as StatsPayload;
+    expect(afterStats.rollup_relay?.sealed_days).toBe(3);
+    expect(afterStats.requests).toBe(expectedStats.requests);
+    expect(afterStats.saved_usd).toBe(expectedStats.saved_usd);
+    expect(afterStats.daily_history?.filter((d) => d.requests > 0).length).toBe(4);
+    const activePriceMode = expectedStats.pricing_assumptions.price_mode ?? 'legacy';
+    expect(loadDailyRollupFile(rollupFile, activePriceMode)?.lastSealedDate).toBe(expectedStats.rollup_relay?.last_sealed_date);
+  });
+
+  it('fails safe to null on corrupt day entries or timezone mismatch, and handles CRLF lines cleanly', async () => {
+    const eventsFile = makeTempEventsFile();
+    const rollupFile = rollupPathForEventsFile(eventsFile);
+    const evPast = makeGoogleEvent(localDayStartMs(2, 12, 0), 's-crlf-1', 6_000);
+    const evToday = makeGoogleEvent(localDayStartMs(0, 12, 0), 's-crlf-2', 3_000);
+    fs.writeFileSync(eventsFile, `${JSON.stringify(evPast)}\r\n${JSON.stringify(evToday)}\r\n`, 'utf8');
+
+    const cold = new DashboardState();
+    await cold.replay(eventsFile);
+    const coldStats = (await cold.serveStats().json()) as StatsPayload;
+    const activePriceMode = coldStats.pricing_assumptions.price_mode ?? 'legacy';
+
+    // CRLF byte offset lands cleanly at the today line boundary on warm restart.
+    const warm = new DashboardState();
+    await warm.replay(eventsFile);
+    const warmStats = (await warm.serveStats().json()) as StatsPayload;
+    expect(warmStats.rollup_relay?.cache_hit).toBe(true);
+    expect(warmStats.requests).toBe(coldStats.requests);
+    expect(warmStats.today?.requests).toBe(coldStats.today?.requests);
+
+    // Corrupting a single day rejects the entire rollup (never silently dropping 1 day).
+    const parsed = JSON.parse(fs.readFileSync(rollupFile, 'utf8')) as {
+      days: Record<string, { byModel: Record<string, unknown> }>;
+      timeZone?: string;
+    };
+    const firstKey = Object.keys(parsed.days)[0]!;
+    parsed.days[firstKey]!.byModel = { broken: { requests: 'nan' } };
+    fs.writeFileSync(rollupFile, JSON.stringify(parsed), 'utf8');
+    expect(loadDailyRollupFile(rollupFile, activePriceMode)).toBeNull();
+
+    // Timezone mismatch also fails safe to null.
+    await warm.replay(eventsFile);
+    expect(loadDailyRollupFile(rollupFile, activePriceMode, 'Pacific/Honolulu')).toBeNull();
+  });
+
+  it('avoids mid-day double-counting across consecutive warm restarts and preserves cohort, latency, warmth & live rollover offset', async () => {
+    const eventsFile = makeTempEventsFile();
+    const evYesterday: TrackEvent = {
+      ...makeAnthropicEvent(localDayStartMs(1, 23, 59), 'sess-mid', 28_000),
+      cohort: 'treatment',
+      session_key: 'sess-mid',
+      stage_ms: { parse: 1.5, stage2_clean: 0.4 },
+    };
+    const evToday1: TrackEvent = {
+      ...makeAnthropicEvent(localDayStartMs(0, 0, 1), 'sess-mid', 29_000),
+      cache_read_tokens: 0,
+      cache_create_tokens: 21_000,
+      cohort: 'treatment',
+      session_key: 'sess-mid',
+      stage_ms: { parse: 2.5, stage2_clean: 0.6 },
+    };
+    const evToday2: TrackEvent = {
+      ...makeAnthropicEvent(localDayStartMs(0, 12, 10), 'sess-mid', 30_000),
+      cohort: 'holdout',
+      compressed: false,
+      session_key: 'sess-hold',
+      stage_ms: { parse: 3.5 },
+    };
+    fs.writeFileSync(
+      eventsFile,
+      [evYesterday, evToday1, evToday2].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8',
+    );
+
+    const cold = new DashboardState();
+    await cold.replay(eventsFile);
+    const coldStats = (await cold.serveStats().json()) as StatsPayload & {
+      cohort_comparison?: { treatment: { turns: number }; holdout: { turns: number } };
+      stage_latency_ms?: Record<string, { count: number }>;
+    };
+
+    const warm1 = new DashboardState();
+    await warm1.replay(eventsFile);
+    const warm2 = new DashboardState();
+    await warm2.replay(eventsFile);
+    const warmStats2 = (await warm2.serveStats().json()) as typeof coldStats;
+
+    expect(warmStats2.rollup_relay?.cache_hit).toBe(true);
+    expect(warmStats2.requests).toBe(coldStats.requests);
+    expect(warmStats2.saved_usd).toBe(coldStats.saved_usd);
+    expect(warmStats2.cohort_comparison?.treatment.turns).toBe(coldStats.cohort_comparison?.treatment.turns);
+    expect(warmStats2.cohort_comparison?.holdout.turns).toBe(coldStats.cohort_comparison?.holdout.turns);
+    expect(warmStats2.stage_latency_ms?.parse?.count).toBe(coldStats.stage_latency_ms?.parse?.count);
+    const cur1 = await warm2.serveCurrentSessionJson().json() as { sessionId: string | null };
+    expect(cur1.sessionId).toBe('sess-mid');
+
+    // Unified ev.ts prevents midnight boundary double-counting between update() and toTrackEvent().
+    const tsCross = new Date(2026, 10, 30, 23, 59, 59, 995).getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(tsCross);
+    const pe: ProxyEvent = {
+      ts: tsCross,
+      method: 'POST',
+      path: '/v1internal:streamGenerateContent',
+      model: 'gemini-4-hydrogen-high',
+      accountingProvider: 'google',
+      status: 200,
+      durationMs: 100,
+    };
+    // Simulate clock ticking into 00:00:00.010 before JSONL serialization.
+    vi.setSystemTime(tsCross + 15);
+    const serialized = toTrackEvent(pe);
+    expect(new Date(serialized.ts).getTime()).toBe(tsCross);
   });
 });

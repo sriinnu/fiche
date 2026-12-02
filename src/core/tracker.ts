@@ -278,7 +278,7 @@ export function toTrackEvent(ev: ProxyEvent): TrackEvent {
   const env = info?.env;
   const u = ev.usage;
   const out: TrackEvent = {
-    ts: new Date().toISOString(),
+    ts: new Date(typeof ev.ts === 'number' && Number.isFinite(ev.ts) ? ev.ts : Date.now()).toISOString(),
     method: ev.method,
     path: ev.path,
     status: ev.status,

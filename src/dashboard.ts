@@ -32,13 +32,12 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import * as readline from 'node:readline';
 import type { ProxyEvent } from './core/proxy.js';
 import type { TrackEvent } from './core/tracker.js';
 import { anthropicReadRate, anthropicWriteRate5m, estimateBillUsd, inputUsdPerMtok, isPricedModel, priceMode, priceSourceFor, PRICE_SNAPSHOT, resolvePricing, type PriceSource } from './core/pricing.js';
 import { imagingHealthIssues } from './core/imaging-health.js';
 import { FICHE_VERSION } from './core/version.js';
-import { CohortAccumulator, type Cohort } from './core/holdout.js';
+import { CohortAccumulator, type Cohort, type CohortAccumulatorState } from './core/holdout.js';
 import type { BaselineSource } from './core/transform.js';
 import { readTurnReport } from './turn-report.js';
 import {
@@ -137,10 +136,13 @@ import {
   DAILY_ROLLUP_FORMAT,
   type DailyBucket,
   type DailyRollupFile,
+  type RollupWarmthSnapshot,
   type SealedDayRecord,
+  type SessionTotals,
   type Totals,
   addDailyBucketInPlace,
   addTotalsInPlace,
+  currentLocalTimeZone,
   emptyDailyBucket,
   emptyTotals,
   loadDailyRollupFile,
@@ -152,6 +154,61 @@ const RECENT_CAP = 50;
 const DAILY_CHART_DAYS = 14;
 const MAX_DAILY_BUCKETS = 3650;
 const MAX_MODEL_KEYS = 256;
+
+async function isByteLineBoundary(filePath: string, offset: number): Promise<boolean> {
+  if (offset === 0) return true;
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+    const buf = Buffer.allocUnsafe(1);
+    const { bytesRead } = await fh.read(buf, 0, 1, offset - 1);
+    return bytesRead === 1 && buf[0] === 0x0a;
+  } catch {
+    return false;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
+async function* readJsonlLinesWithByteOffsets(
+  filePath: string,
+  startOffset: number,
+): AsyncGenerator<{ line: string; offset: number; nextOffset: number }> {
+  const stream = fs.createReadStream(
+    filePath,
+    startOffset > 0 ? { start: startOffset } : undefined,
+  );
+  let carry = Buffer.alloc(0);
+  let baseOffset = startOffset;
+  for await (const rawChunk of stream) {
+    const chunkBuf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+    const buf = carry.length > 0 ? Buffer.concat([carry, chunkBuf]) : chunkBuf;
+    let lineStart = 0;
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] === 0x0a) {
+        const lineEnd = i > lineStart && buf[i - 1] === 0x0d ? i - 1 : i;
+        const line = buf.toString('utf8', lineStart, lineEnd);
+        yield {
+          line,
+          offset: baseOffset + lineStart,
+          nextOffset: baseOffset + i + 1,
+        };
+        lineStart = i + 1;
+      }
+    }
+    carry = lineStart < buf.length ? Buffer.from(buf.subarray(lineStart)) : Buffer.alloc(0);
+    baseOffset += lineStart;
+  }
+  if (carry.length > 0) {
+    const lineEnd = carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
+    const line = carry.toString('utf8', 0, lineEnd);
+    yield {
+      line,
+      offset: baseOffset,
+      nextOffset: baseOffset + carry.length,
+    };
+  }
+}
 
 function localDateKey(ms: number): string {
   const d = new Date(ms);
@@ -269,42 +326,7 @@ export interface RecentRow {
  * can show "what's happening RIGHT NOW" instead of stale lifetime numbers.
  * Field names mirror the JSON wire shape served by `serveCurrentSessionJson`.
  */
-interface SessionTotals {
-  sessionId: string;
-  // Dollar-weighted accumulators. baseline/actual are the SAME math as the
-  // global `Totals.allBaselineEquivalentWeighted` / `allActualInputWeighted`,
-  // but scoped to a single session. Output is excluded because the proxy
-  // doesn't touch it.
-  baselineInputWeighted: number;
-  actualInputWeighted: number;
-  // Honest denominator for the headline: count of requests that contributed
-  // to `baselineInputWeighted` (events that carried a baseline measurement,
-  // matching the global `Totals.baselineMeasuredCount`).
-  baselineMeasuredCount: number;
-  // ALL-rows session totals (measured + unmeasured + passthrough). These pair
-  // up to form the full session bill in $ — used as the honest denominator
-  // for saved-% so the ratio matches the global `saved_pct_of_all_spend`
-  // math but scoped to a single session. Mirrors the global
-  // `Totals.allActualInputWeighted` / `allOutputWeighted` accumulators.
-  allActualInputWeighted: number;
-  allOutputWeighted: number;
-  // RAW token sums — NO rate weighting, NO baseline construction. The honest,
-  // server-sourced compression: 1 − rawActualTokens/rawBaselineTokens.
-  //   rawActualTokens   = Σ(input + cache_create + cache_read)  (real usage)
-  //   rawBaselineTokens = Σ baseline_tokens                     (count_tokens of
-  //                       the SAME body as text)
-  // Two real numbers, one division — nothing in between to get wrong. This is
-  // the headline; the weighted $ figures are diagnostics below it.
-  rawActualTokens: number;
-  rawBaselineTokens: number;
-  // Raw output tokens (the model's reply). inkling does NOT compress output, so
-  // the HONEST total reduction adds it to BOTH sides:
-  //   1 − (rawActual + rawOutput) / (rawBaseline + rawOutput)
-  // Headlining input-only would cherry-pick the part that compresses.
-  rawOutputTokens: number;
-}
-
-// Totals and emptyTotals live in ./daily-rollup.ts so sealed day records share the exact canonical shape.
+// SessionTotals, Totals, and emptyTotals live in ./daily-rollup.ts so sealed day records share the exact canonical shape.
 
 /*
  * ─────────────────────────────────────────────────────────────────────────
@@ -655,6 +677,13 @@ export class DashboardState {
   private todayByteOffset = 0;
   private rollupCacheHit = false;
   private rollupLastSealedDate: string | null = null;
+  private rollupWriteChain: Promise<void> = Promise.resolve();
+  private sealedRecentTail: RecentRow[] | undefined = undefined;
+  private sealedWarmth: RollupWarmthSnapshot | undefined = undefined;
+  private sealedCohort: CohortAccumulatorState | undefined = undefined;
+  private sealedSessions: Array<[string, SessionTotals]> | undefined = undefined;
+  private sealedCurrentSessionId: string | null | undefined = undefined;
+  private sealedStageLatencies: Record<string, { values: number[]; seen: number }> | undefined = undefined;
   private apiStatsCache: { sig: string; body: Record<string, unknown> } | null = null;
   private apiStatsInFlight: { sig: string; promise: Promise<Record<string, unknown> | null> } | null = null;
   private apiSessionsCache: { sig: string; result: AggregateResult } | null = null;
@@ -848,6 +877,25 @@ export class DashboardState {
     };
   }
 
+  private captureSealBoundarySnapshots(): void {
+    this.sealedRecentTail = this.recent.slice(-RECENT_CAP).map((r) => ({ ...r }));
+    this.sealedWarmth = {
+      baseline: [...this.baselineWarmth.entries()].map(([k, v]) => [k, { ...v }]),
+      openai: [...this.openaiWarmth.entries()].map(([k, v]) => [k, { ...v }]),
+      google: [...this.googleWarmth.entries()].map(([k, v]) => [k, { ...v }]),
+    };
+    this.sealedCohort = this.cohortComparison.exportState();
+    this.sealedSessions = [...this.sessions.entries()].map(([k, v]) => [k, { ...v }]);
+    this.sealedCurrentSessionId = this.currentSessionId;
+    const stageLatencies: Record<string, { values: number[]; seen: number }> = {};
+    for (const [k, b] of this.stageLatencies) {
+      if (b.values.length > 0 || b.seen > 0) {
+        stageLatencies[k] = { values: [...b.values], seen: b.seen };
+      }
+    }
+    this.sealedStageLatencies = Object.keys(stageLatencies).length > 0 ? stageLatencies : undefined;
+  }
+
   private buildRollupSnapshot(): DailyRollupFile {
     const days: Record<string, SealedDayRecord> = {};
     let lastSealedDate: string | null = null;
@@ -860,25 +908,35 @@ export class DashboardState {
       format: DAILY_ROLLUP_FORMAT,
       accountingVersion: DAILY_ROLLUP_ACCOUNTING_VERSION,
       priceMode: priceMode(),
+      timeZone: currentLocalTimeZone(),
       lastSealedDate,
       eventsInode: this.eventsFileInode,
       eventsSizeAtSeal: this.eventsSizeAtSeal,
       todayByteOffset: this.todayByteOffset,
       days,
-      recentTail: this.recent.slice(-RECENT_CAP),
+      ...(this.sealedRecentTail ? { recentTail: this.sealedRecentTail } : {}),
+      ...(this.sealedWarmth ? { warmth: this.sealedWarmth } : {}),
+      ...(this.sealedCohort ? { cohort: this.sealedCohort } : {}),
+      ...(this.sealedCurrentSessionId !== undefined ? { currentSessionId: this.sealedCurrentSessionId } : {}),
+      ...(this.sealedSessions ? { sessions: this.sealedSessions } : {}),
+      ...(this.sealedStageLatencies ? { stageLatencies: this.sealedStageLatencies } : {}),
     };
   }
 
   private persistRollupsAsync(): void {
-    if (!this.rollupFilePath || this.sealedDays.size === 0) return;
+    const targetPath = this.rollupFilePath;
+    if (!targetPath || this.sealedDays.size === 0) return;
     const snapshot = this.buildRollupSnapshot();
-    void saveDailyRollupFileAtomic(this.rollupFilePath, snapshot);
+    this.rollupWriteChain = this.rollupWriteChain
+      .then(() => saveDailyRollupFileAtomic(targetPath, snapshot))
+      .catch(() => undefined);
   }
 
   private maybeRolloverDay(targetDateKey: string, persist = true): void {
     if (!targetDateKey || targetDateKey <= this.activeDateKey) return;
     const prevDate = this.activeDateKey;
     const prevDaily = this.dailyByDateModel.get(prevDate);
+    let sealedPrev = false;
     if ((prevDaily && prevDaily.size > 0) || this.liveDayTotalsByModel.size > 0) {
       const sealed = this.buildSealedDayRecord(
         prevDate,
@@ -891,7 +949,9 @@ export class DashboardState {
       );
       this.sealedDays.set(prevDate, sealed);
       this.rollupLastSealedDate = prevDate;
+      sealedPrev = true;
     }
+    this.captureSealBoundarySnapshots();
     this.activeDateKey = targetDateKey;
     this.liveDayTotalsByModel = new Map<string, Totals>();
     this.liveDayOtherSupported = false;
@@ -899,14 +959,35 @@ export class DashboardState {
     this.liveDayBudgetExceeded = 0;
     this.hourlyTodayByModel = Array.from({ length: 24 }, () => new Map<string, DailyBucket>());
     this.hourlyTodayOtherSupported = Array.from({ length: 24 }, () => false);
-    if (persist) {
+    let offsetAdvanced = false;
+    if (this.paths?.eventsFile) {
+      try {
+        const st = fs.statSync(this.paths.eventsFile);
+        const inodeChanged = st.ino !== this.eventsFileInode;
+        this.eventsFileInode = st.ino;
+        this.eventsSizeAtSeal = st.size;
+        if ((inodeChanged || st.size > this.todayByteOffset) && st.size !== this.todayByteOffset) {
+          this.todayByteOffset = st.size;
+          offsetAdvanced = true;
+        }
+      } catch {
+        // Ignore stat failures on uncreated or ephemeral test logs.
+      }
+    }
+    if (persist && (sealedPrev || offsetAdvanced)) {
       this.persistRollupsAsync();
     }
   }
 
   private hydrateSealedRollups(rollup: DailyRollupFile, beforeDateKey: string): void {
-    for (const [dateKey, rec] of Object.entries(rollup.days)) {
-      if (dateKey >= beforeDateKey) continue;
+    const sortedEntries = Object.entries(rollup.days)
+      .filter(([dateKey]) => dateKey < beforeDateKey)
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    const trimmedEntries =
+      sortedEntries.length > MAX_DAILY_BUCKETS
+        ? sortedEntries.slice(-MAX_DAILY_BUCKETS)
+        : sortedEntries;
+    for (const [dateKey, rec] of trimmedEntries) {
       this.sealedDays.set(dateKey, rec);
       this.rollupLastSealedDate =
         this.rollupLastSealedDate === null || dateKey > this.rollupLastSealedDate
@@ -934,6 +1015,51 @@ export class DashboardState {
       }
       this.budgetExceededEvents += rec.budgetExceededEvents;
     }
+    if (rollup.warmth) {
+      for (const [k, v] of rollup.warmth.baseline) {
+        this.lruSet(this.baselineWarmth, k, { ...v }, DashboardState.SESSION_CAP);
+      }
+      for (const [k, v] of rollup.warmth.openai) {
+        this.lruSet(this.openaiWarmth, k, { ...v }, DashboardState.SESSION_CAP);
+      }
+      for (const [k, v] of rollup.warmth.google) {
+        this.lruSet(this.googleWarmth, k, { ...v }, DashboardState.SESSION_CAP);
+      }
+    }
+    if (rollup.cohort) {
+      this.cohortComparison.hydrateState(rollup.cohort);
+    }
+    if (Array.isArray(rollup.sessions)) {
+      for (const [k, v] of rollup.sessions) {
+        this.lruSet(this.sessions, k, { ...v }, DashboardState.SESSION_CAP);
+      }
+    }
+    if (rollup.currentSessionId !== undefined) {
+      this.currentSessionId = rollup.currentSessionId ?? null;
+    }
+    if (rollup.stageLatencies) {
+      for (const [k, b] of Object.entries(rollup.stageLatencies)) {
+        this.stageLatencies.set(k, { values: [...b.values], seen: b.seen });
+      }
+    }
+    this.sealedWarmth = rollup.warmth
+      ? {
+          baseline: rollup.warmth.baseline.map(([k, v]) => [k, { ...v }]),
+          openai: rollup.warmth.openai.map(([k, v]) => [k, { ...v }]),
+          google: rollup.warmth.google.map(([k, v]) => [k, { ...v }]),
+        }
+      : undefined;
+    this.sealedCohort = rollup.cohort;
+    this.sealedSessions = rollup.sessions?.map(([k, v]) => [k, { ...v }]);
+    this.sealedCurrentSessionId = rollup.currentSessionId;
+    this.sealedStageLatencies = rollup.stageLatencies
+      ? Object.fromEntries(
+          Object.entries(rollup.stageLatencies).map(([k, b]) => [
+            k,
+            { values: [...b.values], seen: b.seen },
+          ]),
+        )
+      : undefined;
   }
 
   private dailyBucketFor(dateKey: string, model: string | undefined): DailyBucket {
@@ -1443,7 +1569,8 @@ export class DashboardState {
     const u = ev.usage;
     const info = ev.info;
     const compressed = info?.compressed === true;
-    const eventMs = Date.now();
+    const eventMs =
+      typeof ev.ts === 'number' && Number.isFinite(ev.ts) ? ev.ts : Date.now();
 
     const inp = u?.input_tokens ?? 0;
     const out = u?.output_tokens ?? 0;
@@ -1839,9 +1966,27 @@ export class DashboardState {
    *  bounded to `RECENT_CAP`. */
   async replay(filePath: string): Promise<void> {
     const todayKey = localDateKey(Date.now());
+    let replayLiveDateKey = todayKey;
     this.activeDateKey = todayKey;
     this.rollupFilePath = rollupPathForEventsFile(filePath);
     this.sealedDays.clear();
+    this.totalsByModel.clear();
+    this.otherHasSupportedModel = false;
+    this.dailyByDateModel.clear();
+    this.dailyOtherSupported.clear();
+    this.baselineSources.clear();
+    this.budgetExceededEvents = 0;
+    this.cohortComparison.reset();
+    this.stageLatencies.clear();
+    this.sessions.clear();
+    this.currentSessionId = null;
+    this.baselineWarmth.clear();
+    this.openaiWarmth.clear();
+    this.googleWarmth.clear();
+    this.recent = [];
+    this.contextHistory = [];
+    this.apiStatsCache = null;
+    this.apiSessionsCache = null;
     this.liveDayTotalsByModel = new Map<string, Totals>();
     this.liveDayOtherSupported = false;
     this.liveDayBaselineSources = new Map<string, number>();
@@ -1850,6 +1995,13 @@ export class DashboardState {
     this.hourlyTodayOtherSupported = Array.from({ length: 24 }, () => false);
     this.rollupCacheHit = false;
     this.rollupLastSealedDate = null;
+    this.todayByteOffset = 0;
+    this.sealedRecentTail = undefined;
+    this.sealedWarmth = undefined;
+    this.sealedCohort = undefined;
+    this.sealedSessions = undefined;
+    this.sealedCurrentSessionId = undefined;
+    this.sealedStageLatencies = undefined;
 
     let mainStat: fs.Stats | null = null;
     try {
@@ -1861,22 +2013,32 @@ export class DashboardState {
       this.eventsSizeAtSeal = 0;
     }
 
-    const existingRollup = loadDailyRollupFile(this.rollupFilePath, priceMode());
-    const canFastPath = Boolean(
+    const existingRollup = loadDailyRollupFile(
+      this.rollupFilePath,
+      priceMode(),
+      currentLocalTimeZone(),
+    );
+    const canHydrateSealed = Boolean(
       existingRollup &&
       existingRollup.lastSealedDate &&
-      existingRollup.lastSealedDate < todayKey &&
+      existingRollup.lastSealedDate < todayKey,
+    );
+    const offsetAtBoundary = Boolean(
+      canHydrateSealed &&
+      existingRollup &&
       mainStat &&
       existingRollup.eventsInode === mainStat.ino &&
-      existingRollup.todayByteOffset >= 0 &&
-      existingRollup.todayByteOffset <= mainStat.size,
+      existingRollup.todayByteOffset > 0 &&
+      existingRollup.todayByteOffset <= mainStat.size &&
+      (await isByteLineBoundary(filePath, existingRollup.todayByteOffset)),
     );
+    const canSeekOffset = offsetAtBoundary;
 
     let seedRecentFromRollup: RecentRow[] = [];
-    if (canFastPath && existingRollup) {
+    if (canHydrateSealed && existingRollup) {
       this.hydrateSealedRollups(existingRollup, todayKey);
       this.rollupCacheHit = true;
-      this.todayByteOffset = existingRollup.todayByteOffset;
+      this.todayByteOffset = canSeekOffset ? existingRollup.todayByteOffset : 0;
       if (Array.isArray(existingRollup.recentTail)) {
         seedRecentFromRollup = existingRollup.recentTail.filter(
           (r): r is RecentRow => Boolean(r && typeof r === 'object' && typeof (r as RecentRow).ts === 'number'),
@@ -1884,8 +2046,8 @@ export class DashboardState {
       }
     }
 
-    const candidates = canFastPath ? [filePath] : [`${filePath}.1`, filePath];
-    let anyReadable = canFastPath;
+    const candidates = canSeekOffset ? [filePath] : [`${filePath}.1`, filePath];
+    let anyReadable = canHydrateSealed;
     const finiteNum = (v: unknown, fallback = 0): number =>
       typeof v === 'number' && Number.isFinite(v) ? v : fallback;
     const finiteOptNum = (v: unknown): number | undefined =>
@@ -1924,7 +2086,10 @@ export class DashboardState {
       }
     >();
     let firstTodayByteOffset: number | null = null;
-    let mainFileReadBytes = 0;
+    let mainFileReadBytes = canSeekOffset && existingRollup ? existingRollup.todayByteOffset : 0;
+    let sealBoundaryCaptured = canHydrateSealed;
+    let sawLiveDayEvents = false;
+    const pastRecentTail: RecentRow[] = [];
 
     for (const candidate of candidates) {
       try {
@@ -1935,17 +2100,11 @@ export class DashboardState {
       }
       try {
         const isMainFile = candidate === filePath;
-        const startOffset = isMainFile && canFastPath && existingRollup ? existingRollup.todayByteOffset : 0;
-        let lineByteOffset = startOffset;
-        const stream = fs.createReadStream(
+        const startOffset = isMainFile && canSeekOffset && existingRollup ? existingRollup.todayByteOffset : 0;
+        for await (const { line, offset: curLineOffset, nextOffset: lineByteOffset } of readJsonlLinesWithByteOffsets(
           candidate,
-          startOffset > 0 ? { encoding: 'utf8', start: startOffset } : { encoding: 'utf8' },
-        );
-        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-        for await (const line of rl) {
-          const curLineOffset = lineByteOffset;
-          const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-          lineByteOffset += lineBytes;
+          startOffset,
+        )) {
           if (isMainFile) mainFileReadBytes = lineByteOffset;
           if (!line) continue;
           let parsed: unknown;
@@ -1961,15 +2120,66 @@ export class DashboardState {
           if (!Number.isFinite(parsedMs)) continue;
           const eventMs = parsedMs;
           const eventDateKey = localDateKey(eventMs);
-          if (canFastPath && existingRollup?.lastSealedDate && eventDateKey <= existingRollup.lastSealedDate) {
+          if (canHydrateSealed && existingRollup?.lastSealedDate && eventDateKey <= existingRollup.lastSealedDate) {
             continue;
           }
-          if (isMainFile) {
-            if (eventDateKey < todayKey) {
-              // Out-of-order historical line after today started: keep boundary past it.
-              firstTodayByteOffset = null;
-            } else if (firstTodayByteOffset === null) {
-              firstTodayByteOffset = curLineOffset;
+          if (eventDateKey > replayLiveDateKey) {
+            if (
+              this.liveDayTotalsByModel.size > 0 ||
+              this.liveDayBaselineSources.size > 0 ||
+              this.liveDayBudgetExceeded > 0
+            ) {
+              let prevEntry = replayDayCollector.get(replayLiveDateKey);
+              if (!prevEntry) {
+                prevEntry = {
+                  modelTotals: new Map<string, Totals>(),
+                  otherSupported: this.liveDayOtherSupported,
+                  baselineSources: new Map<string, number>(),
+                  budgetExceededEvents: 0,
+                };
+                replayDayCollector.set(replayLiveDateKey, prevEntry);
+              } else {
+                prevEntry.otherSupported = prevEntry.otherSupported || this.liveDayOtherSupported;
+              }
+              for (const [m, tot] of this.liveDayTotalsByModel) {
+                const res = this.totalsForModelInMap(prevEntry.modelTotals, m, prevEntry.otherSupported);
+                prevEntry.otherSupported = res.otherSupported;
+                addTotalsInPlace(res.totals, tot);
+              }
+              for (const [bsKey, bsCnt] of this.liveDayBaselineSources) {
+                prevEntry.baselineSources.set(bsKey, (prevEntry.baselineSources.get(bsKey) ?? 0) + bsCnt);
+              }
+              prevEntry.budgetExceededEvents += this.liveDayBudgetExceeded;
+            }
+            this.captureSealBoundarySnapshots();
+            sealBoundaryCaptured = true;
+            sawLiveDayEvents = true;
+            replayLiveDateKey = eventDateKey;
+            this.activeDateKey = eventDateKey;
+            this.liveDayTotalsByModel = new Map<string, Totals>();
+            this.liveDayOtherSupported = false;
+            this.liveDayBaselineSources = new Map<string, number>();
+            this.liveDayBudgetExceeded = 0;
+            this.hourlyTodayByModel = Array.from({ length: 24 }, () => new Map<string, DailyBucket>());
+            this.hourlyTodayOtherSupported = Array.from({ length: 24 }, () => false);
+            firstTodayByteOffset = isMainFile ? curLineOffset : null;
+          } else {
+            if (eventDateKey >= replayLiveDateKey) {
+              if (!sealBoundaryCaptured && !sawLiveDayEvents) {
+                this.captureSealBoundarySnapshots();
+                sealBoundaryCaptured = true;
+              }
+              sawLiveDayEvents = true;
+            } else {
+              sealBoundaryCaptured = false;
+            }
+            if (isMainFile) {
+              if (eventDateKey < replayLiveDateKey) {
+                // Out-of-order historical line after today started: keep boundary past it.
+                firstTodayByteOffset = null;
+              } else if (firstTodayByteOffset === null) {
+                firstTodayByteOffset = curLineOffset;
+              }
             }
           }
           const inp = finiteNum(t.input_tokens);
@@ -2308,7 +2518,7 @@ export class DashboardState {
             budgetExceeded: t.transform_budget_exceeded,
             measurement,
             replayDayCollector,
-            liveDateKey: todayKey,
+            liveDateKey: replayLiveDateKey,
           });
 
           if (tailBuffer.length >= RECENT_CAP) tailBuffer.shift();
@@ -2427,11 +2637,27 @@ export class DashboardState {
       };
       this.recent.push(row);
       if (this.recent.length > RECENT_CAP) this.recent.shift();
+      if (localDateKey(eventMs) < replayLiveDateKey) {
+        pastRecentTail.push({ ...row });
+        if (pastRecentTail.length > RECENT_CAP) pastRecentTail.shift();
+      }
+    }
+
+    if (!sealBoundaryCaptured && !sawLiveDayEvents) {
+      this.captureSealBoundarySnapshots();
+      sealBoundaryCaptured = true;
+    }
+    if (pastRecentTail.length > 0) {
+      const merged = [
+        ...(this.sealedRecentTail ?? []),
+        ...pastRecentTail,
+      ];
+      this.sealedRecentTail = merged.slice(-RECENT_CAP);
     }
 
     let sealedNewPastDays = false;
     for (const [dateKey, entry] of [...replayDayCollector.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-      if (dateKey >= todayKey) continue;
+      if (dateKey >= replayLiveDateKey) continue;
       if (this.sealedDays.has(dateKey)) continue;
       const sealed = this.buildSealedDayRecord(
         dateKey,
@@ -2456,8 +2682,11 @@ export class DashboardState {
       this.eventsFileInode = mainStat.ino;
       this.eventsSizeAtSeal = mainStat.size;
     }
-    if (this.rollupFilePath && this.sealedDays.size > 0 && (!canFastPath || sealedNewPastDays || offsetChanged)) {
-      await saveDailyRollupFileAtomic(this.rollupFilePath, this.buildRollupSnapshot());
+    if (this.rollupFilePath && this.sealedDays.size > 0 && (!canSeekOffset || sealedNewPastDays || offsetChanged)) {
+      this.rollupWriteChain = this.rollupWriteChain
+        .then(() => saveDailyRollupFileAtomic(this.rollupFilePath!, this.buildRollupSnapshot()))
+        .catch(() => undefined);
+      await this.rollupWriteChain;
     }
   }
 

@@ -4,6 +4,19 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.2
+
+- **Daemon Stability & Busy-Guard Self-Heal (`src/self-heal.ts`, `src/node.ts`, `apps/macos-bar/`)**:
+  - Added launchd busy-PID `defer_busy` inspection (`5s` health timeout) with bounded `3`-timeout / `60s` escalation (`rollback_required` during soak, `local_heal` outside soak) so busy daemons are never falsely killed mid-stream while genuinely wedged processes still recover.
+  - Raised `FicheBar` transient poll timeout tolerance (`3 → 6`), restricted scheduled `self-heal` to confirmed `ECONNREFUSED`, and added narrow `UND_ERR_INFO` idle-timeout containment on Node 26.
+  - Enabled daemon defaults `transformBudgetMs = 500` (`FICHE_TRANSFORM_BUDGET_MS=0` for unlimited) and `immutablePrefixHygiene = true` across all providers.
+- **Google Turn-Role Preservation, Sealed Stage-2/MMU & O(1) BPE Memoization (`src/core/{google,text-hygiene,context-mmu,prefix-tape,proxy}.ts`)**:
+  - Removed `normalizeGoogleTurnRoles` from `withStampedThoughtSignatures` on un-collapsed Google traffic (keeping `normalizeGeminiThoughtSignatures` only), eliminating Antigravity consecutive-turn merges and cache busts.
+  - Memoized `skill_linker` in `PrefixMemoTape`, preserved `alreadySealedStage2` and memoized static replays across budget expiry, froze Turn-1 skipped `tscg`/`skill_linker` decisions under `immutablePrefixHygiene`, disabled wire-mutating Stage-5 `appendTailHydration` under `immutablePrefixHygiene`, and cached BPE token-savings estimates in `Stage2MemoEntry`.
+- **Immutable Daily Rollup Relay & `FicheBar` Activity Heatmap (`src/daily-rollup.ts`, `src/dashboard.ts`, `src/dashboard/types.ts`, `apps/macos-bar/`)**:
+  - Added `DAILY_ROLLUP_FORMAT=2` (`~/.fiche/daily-rollups.json`) freezing completed past days, timezone, and seal-boundary side-state (`warmth`, `cohort`, `sessions`, `stageLatencies`) across log rotations, CRLF lines, and midnight rollovers, while streaming only live `today` events from `todayByteOffset`.
+  - Exposed `hourly_today`, `daily_history`, and `rollup_relay` on `/proxy-stats` and added an interactive `1D | 1W | 1M | 1Y | All` diverging savings heatmap to `FicheBar` `Activity`.
+
 ## 0.21.1
 
 - **Anthropic `1h` Cache Protection (`src/core/transform.ts`, `src/node.ts`)**: Automatically enables `immutablePrefixHygiene` on requests carrying `cache_control: { ttl: '1h' }` (`reqTtlSec === 3600`) so previously sent prefix blocks never mutate and trigger a `2.0×` cache-write rewrite; overridable via `opts.immutablePrefixHygiene` or tri-state `FICHE_HYGIENE_IMMUTABLE`.
