@@ -2256,6 +2256,14 @@ export class ContextPageStore {
     return out;
   }
 
+  /** O(1) check whether a session owns any archived text or skill-catalog pages. */
+  hasSessionPages(sessionKey?: string): boolean {
+    if (!sessionKey) return this.entryCount() > 0 || this.skillEntries.size > 0;
+    const k = sessionKey.trim();
+    if (!k) return false;
+    return (this.sessionIndex.get(k)?.size ?? 0) > 0 || (this.sessionSkillIds.get(k)?.size ?? 0) > 0;
+  }
+
   /** O(1) resident page count (optionally scoped to one session). */
   getSessionPageCount(sessionKey?: string): number {
     if (!sessionKey) return this.entryCount() + this.skillEntries.size;
@@ -2698,7 +2706,11 @@ export function computeTailHydration(input: TailHydrationInput): TailHydrationRe
   const budgetTokens = Math.max(64, Math.floor(input.budgetTokens ?? 1400));
   const maxSlices = Math.max(1, Math.floor(input.maxSlices ?? 3));
   const sessionKey = input.sessionKey?.trim();
-  if (!sessionKey || input.liveTailTexts.length === 0) {
+  if (
+    !sessionKey ||
+    input.liveTailTexts.length === 0 ||
+    !input.store.hasSessionPages(sessionKey)
+  ) {
     return { text: '', changed: false, slices: [], totalTokens: 0 };
   }
   const tlbTurn = input.store.nextHydrationTurn(sessionKey);
@@ -2715,28 +2727,43 @@ export function computeTailHydration(input: TailHydrationInput): TailHydrationRe
     return { text: '', changed: false, slices: [], totalTokens: 0 };
   }
 
-  // Pre-hash 3-line windows of recentVerbatimTexts for O(|sliceLines|) verbatim dedup.
-  const recentTexts = (input.recentVerbatimTexts ?? []).filter(Boolean);
-  const recent3LineHashes = new Set<string>();
-  for (const r of recentTexts) {
-    const rLines = r.split('\n');
-    for (let i = 0; i + 2 < rLines.length; i++) {
-      const w = `${rLines[i]!.trim()}\n${rLines[i + 1]!.trim()}\n${rLines[i + 2]!.trim()}`;
-      if (w.length >= 24) recent3LineHashes.add(fnv64Hex(w));
+  // Lazy, bounded 3-line window hashes: only computed when a candidate actually
+  // reaches slice dedup, avoiding O(history) hashing on long sessions.
+  const recentTexts = (input.recentVerbatimTexts ?? []).filter(Boolean).slice(-16);
+  let recent3LineHashes: Set<string> | null = null;
+  const getRecent3LineHashes = (): Set<string> => {
+    if (recent3LineHashes) return recent3LineHashes;
+    recent3LineHashes = new Set<string>();
+    let charsScanned = 0;
+    const MAX_VERBATIM_SCAN_CHARS = 64 * 1024;
+    for (let rIdx = recentTexts.length - 1; rIdx >= 0; rIdx--) {
+      const r = recentTexts[rIdx]!;
+      if (charsScanned >= MAX_VERBATIM_SCAN_CHARS) break;
+      const slice = r.length > MAX_VERBATIM_SCAN_CHARS - charsScanned
+        ? r.slice(0, MAX_VERBATIM_SCAN_CHARS - charsScanned)
+        : r;
+      charsScanned += slice.length;
+      const rLines = slice.split('\n');
+      for (let i = 0; i + 2 < rLines.length; i++) {
+        const w = `${rLines[i]!.trim()}\n${rLines[i + 1]!.trim()}\n${rLines[i + 2]!.trim()}`;
+        if (w.length >= 24) recent3LineHashes.add(fnv64Hex(w));
+      }
     }
-  }
+    return recent3LineHashes;
+  };
   const isAlreadyVerbatim = (page: MmuPage, sliceLines: readonly string[]): boolean => {
     for (const r of recentTexts) {
       if (r.length >= page.rawText.length && r.includes(page.rawText)) return true;
     }
     if (sliceLines.length >= 3) {
+      const hashes = getRecent3LineHashes();
       let windowHits = 0;
       let totalWindows = 0;
       for (let i = 0; i + 2 < sliceLines.length; i++) {
         const w = `${sliceLines[i]!.trim()}\n${sliceLines[i + 1]!.trim()}\n${sliceLines[i + 2]!.trim()}`;
         if (w.length < 24) continue;
         totalWindows += 1;
-        if (recent3LineHashes.has(fnv64Hex(w))) windowHits += 1;
+        if (hashes.has(fnv64Hex(w))) windowHits += 1;
       }
       if (totalWindows > 0) {
         if (sliceLines.length <= 5 && windowHits === totalWindows) return true;
@@ -3777,6 +3804,7 @@ export interface LinkSessionSkillsInput {
   readonly minSkills?: number;
   readonly alwaysKeep?: readonly string[];
   readonly workspaceHints?: readonly string[];
+  readonly immutablePrefix?: boolean;
 }
 
 export interface LinkSessionSkillsResult {
@@ -4001,7 +4029,10 @@ export function linkSessionSkills(input: LinkSessionSkillsInput): LinkSessionSki
     } else {
       const pgId = pageIdForText(entry.rawEntry);
       stubbedEntries.push({ entry, pageId: pgId });
-      outLines.push(`- ${entry.name} [${pgId}] (stubbed; mention name to auto-hydrate)`);
+      const hint = input.immutablePrefix
+        ? 'stubbed; call page_in to hydrate'
+        : 'stubbed; mention name to auto-hydrate';
+      outLines.push(`- ${entry.name} [${pgId}] (${hint})`);
     }
     i = entry.endLine;
   }

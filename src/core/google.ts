@@ -1995,18 +1995,6 @@ export async function transformGoogleGenerateContent(
   return { body: transformedBytes, info };
 }
 
-function isNormalizedGoogleTurnRoles(contents: GoogleContent[]): boolean {
-  if (contents.length === 0) return true;
-  for (let i = 0; i < contents.length; i++) {
-    const turn = contents[i];
-    if (!turn || !Array.isArray(turn.parts) || turn.parts.length === 0) return false;
-    const expectedRole = i % 2 === 0 ? 'user' : 'model';
-    const role = turn.role === 'model' ? 'model' : 'user';
-    if (role !== expectedRole) return false;
-  }
-  return contents.length % 2 === 1;
-}
-
 function withStampedThoughtSignatures(
   req: GoogleGenerateContentRequest,
   bodyBytes: Uint8Array,
@@ -2014,11 +2002,10 @@ function withStampedThoughtSignatures(
   envelopeRecord?: Record<string, unknown>,
 ): { body: Uint8Array; info: TransformInfo } {
   if (!Array.isArray(req.contents)) return { body: bodyBytes, info };
-  const normalized = isNormalizedGoogleTurnRoles(req.contents)
-    ? req.contents
-    : normalizeGoogleTurnRoles(req.contents);
-  const normalizedSignatures = normalizeGeminiThoughtSignatures(normalized);
-  if (normalizedSignatures === req.contents && normalized === req.contents) return { body: bodyBytes, info };
+  // Never merge/collapse or append synthetic turns on un-collapsed Google
+  // payloads: mutating req.contents shifts history indices and busts caches.
+  const normalizedSignatures = normalizeGeminiThoughtSignatures(req.contents);
+  if (normalizedSignatures === req.contents) return { body: bodyBytes, info };
   const outObj = envelopeRecord
     ? { ...envelopeRecord, request: { ...req, contents: normalizedSignatures } }
     : { ...req, contents: normalizedSignatures };

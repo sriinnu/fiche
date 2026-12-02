@@ -177,6 +177,9 @@ export interface ProxyConfig {
 }
 
 export interface ProxyEvent {
+  /** Monotonic / shared epoch-ms timestamp stamped once per completed request so live
+   *  dashboard rollups and persisted JSONL rows never straddle midnight inconsistently. */
+  ts?: number;
   method: string;
   path: string;
   /** Top-level request model when present. Used for telemetry/dashboard labels only. */
@@ -3048,6 +3051,18 @@ let responseContentType: string | undefined;
             if (prefixAttr.outboundFirstChange.index !== undefined) {
               r.info.prefixFirstChangeIndex = prefixAttr.outboundFirstChange.index;
             }
+          }
+          if (
+            (optsWithSession.immutablePrefixHygiene === true ||
+              r.info.textHygieneStages?.includes('immutable_prefix')) &&
+            prefixAttr.attribution === 'fiche'
+          ) {
+            const loc = prefixAttr.outboundFirstChange
+              ? `${prefixAttr.outboundFirstChange.section}${prefixAttr.outboundFirstChange.index !== undefined ? `[${prefixAttr.outboundFirstChange.index}]` : ''}`
+              : 'unknown';
+            console.warn(
+              `[${new Date().toISOString()}] [fiche] immutable-prefix drift warning: model=${routeModel ?? 'unknown'} session=${r.info.sessionKey ?? r.info.firstUserSha8 ?? 'none'} loc=${loc} stages=${(r.info.textHygieneStages ?? []).join(',') || 'none'}`,
+            );
           }
           requestImagedUpstream = Boolean(r.info.compressed && (r.info.imageCount ?? 0) > 0);
           // Probes go to the configured Anthropic upstream with the host's keys; a

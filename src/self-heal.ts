@@ -38,6 +38,8 @@ export type SelfHealAction =
   | 'up_to_date';
 
 export const DEFAULT_SOAK_MS = 60_000;
+export const SELF_HEAL_BUSY_ESCALATE_TIMEOUTS = 3;
+export const SELF_HEAL_BUSY_ESCALATE_WINDOW_MS = 60_000;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
 const MAX_QUARANTINED_ENTRIES = 16;
 
@@ -155,6 +157,8 @@ export interface SelfHealState {
   readonly lastHealedVersion: string | null;
   readonly quarantined: readonly QuarantineRecord[];
   readonly pendingSoak: PendingSoakRecord | null;
+  readonly consecutiveBusyTimeouts?: number;
+  readonly busySinceMs?: number | null;
 }
 
 export function emptySelfHealState(channel: SelfHealChannel = 'stable'): SelfHealState {
@@ -167,6 +171,8 @@ export function emptySelfHealState(channel: SelfHealChannel = 'stable'): SelfHea
     lastHealedVersion: null,
     quarantined: [],
     pendingSoak: null,
+    consecutiveBusyTimeouts: 0,
+    busySinceMs: null,
   };
 }
 
@@ -214,6 +220,16 @@ export function loadSelfHealState(
             soakMs: ps.soakMs,
           }
         : null;
+    const consecutiveBusyTimeouts =
+      typeof parsed.consecutiveBusyTimeouts === 'number' &&
+      Number.isFinite(parsed.consecutiveBusyTimeouts) &&
+      parsed.consecutiveBusyTimeouts >= 0
+        ? Math.floor(parsed.consecutiveBusyTimeouts)
+        : 0;
+    const busySinceMs =
+      typeof parsed.busySinceMs === 'number' && Number.isFinite(parsed.busySinceMs)
+        ? parsed.busySinceMs
+        : null;
     return {
       format: 1,
       channel,
@@ -223,6 +239,8 @@ export function loadSelfHealState(
       lastHealedVersion: typeof parsed.lastHealedVersion === 'string' ? parsed.lastHealedVersion : null,
       quarantined,
       pendingSoak,
+      consecutiveBusyTimeouts,
+      busySinceMs,
     };
   } catch {
     return emptySelfHealState(defaultChannel);
@@ -290,6 +308,8 @@ export interface SelfHealPlanInput {
   readonly cliVersion: string;
   readonly daemonVersion: string | null;
   readonly daemonRunning: boolean;
+  readonly launchdProcessRunning?: boolean;
+  readonly launchdPid?: number | null;
   readonly activeRequests: number | null;
   readonly plistInstalled: boolean;
   readonly serviceIssues: readonly ServiceIssue[];
@@ -307,16 +327,30 @@ export interface SelfHealPlan {
 export function planSelfHeal(input: SelfHealPlanInput): SelfHealPlan {
   const nowMs = input.nowMs ?? Date.now();
   const force = input.forceApply === true;
+  const nextBusyCount = (input.state.consecutiveBusyTimeouts ?? 0) + 1;
+  const busySince = input.state.busySinceMs ?? nowMs;
+  const busyEscalated =
+    nextBusyCount >= SELF_HEAL_BUSY_ESCALATE_TIMEOUTS &&
+    nowMs - busySince >= SELF_HEAL_BUSY_ESCALATE_WINDOW_MS;
   const soak = input.state.pendingSoak;
   if (soak) {
     const soakedVer = parseSemver(soak.version)?.raw ?? soak.version;
     const daemonNorm = parseSemver(input.daemonVersion)?.raw ?? input.daemonVersion;
+    if (!input.daemonRunning && input.launchdProcessRunning && !force && !busyEscalated) {
+      return {
+        action: 'defer_busy',
+        targetVersion: soakedVer,
+        reason: `soaked daemon v${soakedVer}${input.launchdPid ? ` (pid ${input.launchdPid})` : ''} is running under launchd but /api/health timed out (busy); deferring soak check (${nextBusyCount}/${SELF_HEAL_BUSY_ESCALATE_TIMEOUTS})`,
+      };
+    }
     if (!input.daemonRunning || daemonNorm !== soakedVer) {
       return {
         action: 'rollback_required',
         targetVersion: soakedVer,
         reason: !input.daemonRunning
-          ? `post-cutover daemon offline during soak for v${soakedVer}`
+          ? busyEscalated
+            ? `post-cutover daemon wedged during soak for v${soakedVer} (${nextBusyCount} health timeouts over ${Math.round((nowMs - busySince) / 1000)}s)`
+            : `post-cutover daemon offline during soak for v${soakedVer}`
           : `post-cutover daemon reports ${daemonNorm ?? 'unknown'} instead of soaked v${soakedVer}`,
       };
     }
@@ -348,6 +382,13 @@ export function planSelfHeal(input: SelfHealPlanInput): SelfHealPlan {
       issue.code === 'plist_path_versioned' ||
       issue.code === 'daemon_version_mismatch',
   );
+  if (!input.daemonRunning && input.launchdProcessRunning && !force && !busyEscalated) {
+    return {
+      action: 'defer_busy',
+      targetVersion: parseSemver(input.cliVersion)?.raw ?? input.cliVersion,
+      reason: `daemon${input.launchdPid ? ` (pid ${input.launchdPid})` : ''} is running under launchd but /api/health timed out (busy); deferring self-heal (${nextBusyCount}/${SELF_HEAL_BUSY_ESCALATE_TIMEOUTS})`,
+    };
+  }
   const cliAheadOfDaemon =
     input.daemonVersion !== null &&
     parseSemver(input.cliVersion) !== null &&

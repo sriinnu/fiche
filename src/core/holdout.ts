@@ -146,9 +146,75 @@ function summarizeBucket(b: MutableBucket): CohortBucketSummary {
   };
 }
 
+export interface SerializedCohortBucket {
+  readonly turns: number;
+  readonly sessions: readonly string[];
+  readonly usageTurns: number;
+  readonly inputTokensTotal: number;
+  readonly meanInput: number;
+  readonly m2Input: number;
+  readonly cacheReadTokensTotal: number;
+  readonly cacheHitTurns: number;
+  readonly ficheCausedBreaks: number;
+  readonly pricedTurns: number;
+  readonly totalUsd: number;
+}
+
+export interface CohortAccumulatorState {
+  readonly treatment: SerializedCohortBucket;
+  readonly holdout: SerializedCohortBucket;
+}
+
+function serializeBucket(b: MutableBucket): SerializedCohortBucket {
+  return {
+    turns: b.turns,
+    sessions: [...b.sessions],
+    usageTurns: b.usageTurns,
+    inputTokensTotal: b.inputTokensTotal,
+    meanInput: b.meanInput,
+    m2Input: b.m2Input,
+    cacheReadTokensTotal: b.cacheReadTokensTotal,
+    cacheHitTurns: b.cacheHitTurns,
+    ficheCausedBreaks: b.ficheCausedBreaks,
+    pricedTurns: b.pricedTurns,
+    totalUsd: b.totalUsd,
+  };
+}
+
+function copySerializedInto(target: MutableBucket, src: SerializedCohortBucket): void {
+  target.turns = src.turns;
+  target.sessions = new Set(src.sessions.slice(-MAX_SESSIONS_PER_COHORT));
+  target.usageTurns = src.usageTurns;
+  target.inputTokensTotal = src.inputTokensTotal;
+  target.meanInput = src.meanInput;
+  target.m2Input = src.m2Input;
+  target.cacheReadTokensTotal = src.cacheReadTokensTotal;
+  target.cacheHitTurns = src.cacheHitTurns;
+  target.ficheCausedBreaks = src.ficheCausedBreaks;
+  target.pricedTurns = src.pricedTurns;
+  target.totalUsd = src.totalUsd;
+}
+
 export class CohortAccumulator {
   private readonly treatment = emptyBucket();
   private readonly holdout = emptyBucket();
+
+  reset(): void {
+    Object.assign(this.treatment, emptyBucket());
+    Object.assign(this.holdout, emptyBucket());
+  }
+
+  exportState(): CohortAccumulatorState {
+    return {
+      treatment: serializeBucket(this.treatment),
+      holdout: serializeBucket(this.holdout),
+    };
+  }
+
+  hydrateState(state: CohortAccumulatorState): void {
+    copySerializedInto(this.treatment, state.treatment);
+    copySerializedInto(this.holdout, state.holdout);
+  }
 
   record(sample: CohortTurnSample): void {
     const b = sample.cohort === 'holdout' ? this.holdout : this.treatment;

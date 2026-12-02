@@ -1941,9 +1941,28 @@ Usage:
     }
 
     const plistInstalled = fs.existsSync(plistPath);
-    const health = dryRun ? null : await fetchHealth(port);
+    const health = dryRun ? null : await fetchHealth(port, 5_000);
     const daemonVersion = typeof health?.version === 'string' ? health.version : null;
     const daemonRunning = Boolean(health);
+    const nowMs = Date.now();
+    if (daemonRunning && !dryRun && ((state.consecutiveBusyTimeouts ?? 0) > 0 || state.busySinceMs != null)) {
+      state = { ...state, consecutiveBusyTimeouts: 0, busySinceMs: null };
+      saveSelfHealState(statePath, state);
+    }
+    let launchdProcessRunning = false;
+    let launchdPid: number | null = null;
+    if (!daemonRunning && plistInstalled && !dryRun && process.platform === 'darwin') {
+      const printRes = runLaunchctl(['print', serviceTarget], dryRun);
+      if (printRes.status === 0) {
+        const stateMatch = printRes.stdout.match(/^\tstate\s*=\s*(\S+)/m) ?? printRes.stdout.match(/^\s*state\s*=\s*(\S+)/m);
+        const pidMatch = printRes.stdout.match(/^\tpid\s*=\s*(\d+)/m) ?? printRes.stdout.match(/^\s*pid\s*=\s*(\d+)/m);
+        const parsedPid = pidMatch ? Number(pidMatch[1]) : NaN;
+        if (stateMatch?.[1] === 'running' && Number.isSafeInteger(parsedPid) && parsedPid > 1) {
+          launchdProcessRunning = true;
+          launchdPid = parsedPid;
+        }
+      }
+    }
     const activeRequests = typeof health?.active_requests === 'number' ? health.active_requests : null;
     const prevPid = typeof health?.pid === 'number' ? health.pid : undefined;
     const cliVersion = resolvedCliVersion();
@@ -1981,11 +2000,14 @@ Usage:
       cliVersion,
       daemonVersion,
       daemonRunning,
+      launchdProcessRunning,
+      launchdPid,
       activeRequests,
       plistInstalled,
       serviceIssues: assessment.issues,
       remoteLatestVersion,
       state,
+      nowMs,
     });
 
     const emitSelfHeal = (
@@ -2025,8 +2047,18 @@ Usage:
       return emitSelfHeal(true, plan.action, plan.reason);
     }
 
+    if (plan.action === 'defer_busy') {
+      state = {
+        ...state,
+        consecutiveBusyTimeouts: (state.consecutiveBusyTimeouts ?? 0) + 1,
+        busySinceMs: state.busySinceMs ?? nowMs,
+      };
+      saveSelfHealState(statePath, state);
+      return emitSelfHeal(true, 'defer_busy', plan.reason);
+    }
+
     if (plan.action === 'soak_passed') {
-      state = { ...state, pendingSoak: null };
+      state = { ...state, pendingSoak: null, consecutiveBusyTimeouts: 0, busySinceMs: null };
       saveSelfHealState(statePath, state);
       return emitSelfHeal(true, 'soak_passed', plan.reason);
     }
@@ -2035,7 +2067,7 @@ Usage:
       const soakedVer = state.pendingSoak!.version;
       const prevPlistXml = state.pendingSoak!.previousPlistXml;
       state = recordQuarantine(state, soakedVer, plan.reason);
-      state = { ...state, pendingSoak: null };
+      state = { ...state, pendingSoak: null, consecutiveBusyTimeouts: 0, busySinceMs: null };
       if (prevPlistXml) {
         fs.mkdirSync(path.dirname(plistPath), { recursive: true });
         atomicWriteFileSync(plistPath, prevPlistXml, { mode: 0o600, dirMode: 0o755, fsync: true });
@@ -2130,6 +2162,8 @@ Usage:
       ...state,
       lastHealedAt: new Date().toISOString(),
       lastHealedVersion: targetVersion,
+      consecutiveBusyTimeouts: 0,
+      busySinceMs: null,
       pendingSoak: {
         version: targetVersion,
         previousVersion: daemonVersion,
@@ -3576,6 +3610,21 @@ async function main(): Promise<void> {
   shutdownHandler = shutdown;
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('uncaughtException', (err: unknown) => {
+    const e = err as { code?: unknown; message?: unknown; stack?: unknown } | null;
+    const code = typeof e?.code === 'string' ? e.code : '';
+    const msg = typeof e?.message === 'string' ? e.message : '';
+    const stack = typeof e?.stack === 'string' ? e.stack : '';
+    if (
+      code === 'UND_ERR_INFO' &&
+      (msg.includes('socket idle timeout') || stack.includes('onHttp2SessionIdleTimeout'))
+    ) {
+      console.error(`[${new Date().toISOString()}] [fiche] warning: suppressed non-fatal undici HTTP/2 idle-timeout stream error (UND_ERR_INFO)`);
+      return;
+    }
+    console.error('[fiche] uncaught exception:', err);
+    process.exit(1);
+  });
 
   const announce = () => {
     const routes = resolveUpstreams(config);
@@ -3753,18 +3802,19 @@ async function main(): Promise<void> {
         Number.isFinite(parsedHorizon) && parsedHorizon >= 1 && parsedHorizon <= 100
           ? { historyAmortizationHorizon: parsedHorizon }
           : {};
+      const DEFAULT_DAEMON_TRANSFORM_BUDGET_MS = 500;
       const rawBudgetMs = (readBrandEnv('TRANSFORM_BUDGET_MS') ?? '').trim();
       const parsedBudgetMs = rawBudgetMs ? Number.parseInt(rawBudgetMs, 10) : NaN;
       const budgetOpt =
-        Number.isFinite(parsedBudgetMs) && parsedBudgetMs > 0
-          ? { transformBudgetMs: parsedBudgetMs }
-          : {};
+        rawBudgetMs === '0'
+          ? {}
+          : Number.isFinite(parsedBudgetMs) && parsedBudgetMs > 0
+            ? { transformBudgetMs: parsedBudgetMs }
+            : { transformBudgetMs: DEFAULT_DAEMON_TRANSFORM_BUDGET_MS };
       const rawImmutable = (readBrandEnv('HYGIENE_IMMUTABLE') ?? '').trim();
-      const immutableOpt = /^(1|true|yes|on)$/i.test(rawImmutable)
-        ? { immutablePrefixHygiene: true }
-        : /^(0|false|no|off)$/i.test(rawImmutable)
-          ? { immutablePrefixHygiene: false }
-          : {};
+      const immutableOpt = /^(0|false|no|off)$/i.test(rawImmutable)
+        ? { immutablePrefixHygiene: false }
+        : { immutablePrefixHygiene: true };
       return {
         ...horizonOpt,
         ...budgetOpt,
@@ -3776,6 +3826,9 @@ async function main(): Promise<void> {
     onRequest: (e) => {
       const task = (async () => {
         try {
+          // Stamp one shared epoch-ms timestamp before updating the in-memory
+          // dashboard or writing JSONL so midnight-crossing requests agree everywhere.
+          if (e.ts === undefined) e.ts = Date.now();
           // Feed the dashboard BEFORE tracker.emit — toTrackEvent strips
           // info.firstImagePng, so capturing has to happen on the raw event.
           dashboard.update(e);

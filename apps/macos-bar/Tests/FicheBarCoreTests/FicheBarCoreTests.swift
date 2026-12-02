@@ -176,4 +176,62 @@ final class FicheBarCoreTests: XCTestCase {
         XCTAssertEqual(Fmt.savingsUsd(-81.6), "$81.60 cost")
         XCTAssertEqual(Fmt.savingsUsd(-123.4), "$123.4 cost")
     }
+
+    func testProxyStatsDecodesHourlyTodayDailyHistoryAndRollupRelay() throws {
+        let json = """
+        {
+          "requests": 15,
+          "compressed_requests": 12,
+          "hourly_today": [
+            {
+              "hour": 22,
+              "requests": 7,
+              "compressed": 6,
+              "imaged": 1,
+              "text_compressed": 5,
+              "baseline_input_weighted": 25000,
+              "actual_input_weighted": 18000,
+              "saved_tokens": 7000,
+              "raw_saved_tokens": 11000,
+              "saved_pct": 28.0,
+              "saved_usd": 0.09,
+              "cliff_saved_usd": 0,
+              "is_current_hour": true
+            }
+          ],
+          "daily_history": [
+            {
+              "date": "2026-11-10",
+              "requests": 8,
+              "compressed": 6,
+              "imaged": 2,
+              "text_compressed": 4,
+              "baseline_input_weighted": 40000,
+              "actual_input_weighted": 28000,
+              "saved_tokens": 12000,
+              "raw_saved_tokens": 16000,
+              "saved_pct": 30.0,
+              "saved_usd": 0.14,
+              "cliff_saved_usd": 0,
+              "is_today": false
+            }
+          ],
+          "rollup_relay": {
+            "sealed_days": 14,
+            "last_sealed_date": "2026-11-29",
+            "live_date": "2026-11-30",
+            "cache_hit": true
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ProxyStatsResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.hourlyToday.count, 1)
+        XCTAssertEqual(decoded.hourlyToday.first?.hourLabel, "22:00")
+        XCTAssertEqual(decoded.hourlyToday.first?.isCurrentHour, true)
+        XCTAssertEqual(decoded.dailyHistory.count, 1)
+        XCTAssertEqual(decoded.dailyHistory.first?.date, "2026-11-10")
+        XCTAssertEqual(decoded.rollupRelay?.sealedDays, 14)
+        XCTAssertEqual(decoded.rollupRelay?.lastSealedDate, "2026-11-29")
+        XCTAssertEqual(decoded.rollupRelay?.cacheHit, true)
+    }
 }

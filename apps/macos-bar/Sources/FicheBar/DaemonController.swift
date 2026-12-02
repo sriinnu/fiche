@@ -167,6 +167,7 @@ final class DaemonController: ObservableObject {
     @Published var selectedTab: PopoverTab = .activity
     @Published var heroScope: HeroScope = .lifetime
     @Published var dailyMetric: DailyChartMetric = .tokens
+    @Published var heatmapRange: HeatmapRange = .month
     @Published var modelStatsScope: ModelStatsScope = .sevenDays
 
     // Live daemon state
@@ -242,7 +243,7 @@ final class DaemonController: ObservableObject {
 
     nonisolated private static let zdotdirProbeCache = ZdotdirProbeCache()
 
-    private static let maxTransientTimeoutsBeforeOffline = 3
+    private static let maxTransientTimeoutsBeforeOffline = 6
     private static let selfHealCheckInterval: TimeInterval = 300.0
     private static let selfHealSoakCheckInterval: TimeInterval = 30.0
     private static let readinessPollIterations = 100 // 25s @ 250ms, matching SERVICE_READY_TIMEOUT_MS
@@ -680,7 +681,15 @@ final class DaemonController: ObservableObject {
         if let last = lastSelfHealCheckAt, Date().timeIntervalSince(last) < interval {
             return
         }
-        let idleNow = !isPopoverOpen && (health?.activeRequests ?? 0) == 0
+        let confirmedIdle: Bool = {
+            if let h = health {
+                return (h.activeRequests ?? 0) == 0
+            }
+            // Only allow offline self-heal when the daemon is confirmed unreachable (ECONNREFUSED),
+            // never when /api/health merely timed out on a busy event loop.
+            return phase == .stopped && consecutivePollTimeouts == 0
+        }()
+        let idleNow = !isPopoverOpen && confirmedIdle
         await checkAndApplySelfHeal(allowApply: autoHealEnabled && idleNow, force: false)
     }
 

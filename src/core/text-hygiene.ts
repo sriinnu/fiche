@@ -1700,68 +1700,173 @@ function runWireTextEngine(args: {
   const tape = getGlobalPrefixTape();
 
   if (effectiveOpts?.deepTextCompact) {
-    if (!isBudgetExceeded() && effectiveOpts.enableSkillLinker !== false && mmuStore && effectiveOpts.firstUserText) {
-      const tSkill = nowMs();
-      for (const sSlot of staticSlots) {
-        const raw = sSlot.get();
-        const linked = linkSessionSkills({
-          text: raw,
-          firstUserText: effectiveOpts.firstUserText,
-          sessionKey,
-          store: mmuStore,
-          pinnedStore: SESSION_PINNED_SKILL_STORE,
-        });
-        if (linked.changed && linked.text.length < raw.length && linked.savedTokens > 0) {
-          sSlot.set(linked.text);
-          staticSavedChars += linked.savedChars;
-          staticSavedTokens += linked.savedTokens;
-          if (linked.savedTokensCharEstimated) staticCharEstimatedTokens += linked.savedTokens;
-          staticBlocks += 1;
-          stages.add('skill_linker');
+    if (effectiveOpts.enableSkillLinker !== false && mmuStore && effectiveOpts.firstUserText) {
+      const skillRanPrior = Boolean(sessionKey && hasStage2SealKey(sessionKey, 'static:skill_linker:ran'));
+      const skillSkippedPrior = Boolean(
+        immutablePrefix &&
+          sessionKey &&
+          hasStage2SealKey(sessionKey, 'static:skill_linker:skipped') &&
+          !skillRanPrior,
+      );
+      if (!skillSkippedPrior) {
+        if (!skillRanPrior && isBudgetExceeded()) {
+          if (immutablePrefix && sessionKey) {
+            recordStage2SealKey(sessionKey, 'static:skill_linker:skipped');
+          }
+        } else {
+          const tSkill = nowMs();
+          const firstUserKey = !sessionKey ? tapeHash64Hex(effectiveOpts.firstUserText) : '';
+          let skillChangedAny = false;
+          for (const sSlot of staticSlots) {
+            const raw = sSlot.get();
+            const rawHash = raw.length >= 64 ? tapeHash64Hex(raw) : undefined;
+            const skillMemoKey = rawHash
+              ? `skill_linker\0${sessionKey ?? ''}\0${firstUserKey}\0${immutablePrefix ? '1' : '0'}\0${raw.length}:${rawHash}`
+              : undefined;
+            const skillSkipSealKey = rawHash
+              ? `static_skill_skip\0${raw.length}:${rawHash}`
+              : undefined;
+            let skillMemo = skillMemoKey ? tape.getStage2(skillMemoKey) : undefined;
+            const needsMmuRepopulate = Boolean(
+              skillMemo?.changed && sessionKey && !mmuStore.hasSessionPages(sessionKey),
+            );
+            if (!skillMemo || (needsMmuRepopulate && !isBudgetExceeded())) {
+              if (!skillMemo) {
+                if (
+                  isBudgetExceeded() ||
+                  (immutablePrefix && sessionKey && skillSkipSealKey && hasStage2SealKey(sessionKey, skillSkipSealKey))
+                ) {
+                  if (immutablePrefix && sessionKey && skillSkipSealKey) {
+                    recordStage2SealKey(sessionKey, skillSkipSealKey);
+                  }
+                  continue;
+                }
+              }
+              const linked = linkSessionSkills({
+                text: raw,
+                firstUserText: effectiveOpts.firstUserText,
+                sessionKey,
+                store: mmuStore,
+                pinnedStore: SESSION_PINNED_SKILL_STORE,
+                immutablePrefix,
+              });
+              const changed = linked.changed && linked.text.length < raw.length && linked.savedTokens > 0;
+              const savedEst = changed ? estimateTokensSavedSourced(raw, linked.text) : undefined;
+              skillMemo = {
+                text: linked.text,
+                changed: Boolean(changed && savedEst && savedEst.tokens > 0),
+                stages: linked.changed ? ['skill_linker'] : [],
+                ...(savedEst && savedEst.tokens > 0
+                  ? { savedTokens: savedEst.tokens, savedTokensCharEstimated: savedEst.charEstimated }
+                  : {}),
+              };
+              if (skillMemoKey) {
+                tape.setStage2(skillMemoKey, skillMemo);
+              }
+            }
+            if (skillMemo.changed && skillMemo.text.length < raw.length) {
+              const savedEst: SourcedTokenEstimate =
+                skillMemo.savedTokens !== undefined
+                  ? { tokens: skillMemo.savedTokens, charEstimated: skillMemo.savedTokensCharEstimated === true }
+                  : estimateTokensSavedSourced(raw, skillMemo.text);
+              if (savedEst.tokens > 0) {
+                sSlot.set(skillMemo.text);
+                staticSavedChars += raw.length - skillMemo.text.length;
+                staticSavedTokens += savedEst.tokens;
+                if (savedEst.charEstimated) staticCharEstimatedTokens += savedEst.tokens;
+                staticBlocks += 1;
+                skillChangedAny = true;
+                stages.add('skill_linker');
+              }
+            }
+          }
+          if (immutablePrefix && sessionKey && !skillRanPrior && skillChangedAny) {
+            recordStage2SealKey(sessionKey, 'static:skill_linker:ran');
+          }
+          recordStageTime('skill_linker', tSkill);
         }
       }
-      recordStageTime('skill_linker', tSkill);
     }
 
-    if (!isBudgetExceeded() && effectiveOpts.enableTscg !== false) {
-      const tTscg = nowMs();
-      const schemaRes = compileToolSchemas(tools, wire);
-      if (schemaRes.changed) {
-        staticSavedChars += schemaRes.savedChars;
-        staticSavedTokens += schemaRes.savedTokens;
-        if (schemaRes.savedTokensCharEstimated) staticCharEstimatedTokens += schemaRes.savedTokens;
-        staticBlocks += 1;
-        stages.add('tscg');
-        if (schemaRes.schemaDagFactored) stages.add('schema_dag');
-      }
-      for (const sSlot of staticSlots) {
-        if (isBudgetExceeded()) break;
-        const raw = sSlot.get();
-        const staticKey =
-          raw.length >= 256 && raw.length <= MAX_HYGIENE_BLOCK_CHARS
-            ? `static_tscg\0${raw.length}:${tapeHash64Hex(raw)}`
-            : undefined;
-        let staticRes = staticKey ? tape.getStage2(staticKey) : undefined;
-        if (!staticRes) {
-          const computed = compileSegmentedStaticText(raw);
-          staticRes = {
-            text: computed.text,
-            changed: computed.changed,
-            stages: computed.changed ? ['tscg'] : [],
-          };
-          if (staticKey) tape.setStage2(staticKey, staticRes);
+    if (effectiveOpts.enableTscg !== false) {
+      const tscgRanPrior = Boolean(sessionKey && hasStage2SealKey(sessionKey, 'static:tscg:ran'));
+      const tscgSkippedPrior = Boolean(
+        immutablePrefix &&
+          sessionKey &&
+          hasStage2SealKey(sessionKey, 'static:tscg:skipped') &&
+          !tscgRanPrior,
+      );
+      if (!tscgSkippedPrior) {
+        if (!tscgRanPrior && isBudgetExceeded()) {
+          if (immutablePrefix && sessionKey) {
+            recordStage2SealKey(sessionKey, 'static:tscg:skipped');
+          }
+        } else {
+          const tTscg = nowMs();
+          let tscgPartialSkip = false;
+          const schemaRes = compileToolSchemas(tools, wire);
+          if (schemaRes.changed) {
+            staticSavedChars += schemaRes.savedChars;
+            staticSavedTokens += schemaRes.savedTokens;
+            if (schemaRes.savedTokensCharEstimated) staticCharEstimatedTokens += schemaRes.savedTokens;
+            staticBlocks += 1;
+            stages.add('tscg');
+            if (schemaRes.schemaDagFactored) stages.add('schema_dag');
+          }
+          for (const sSlot of staticSlots) {
+            const raw = sSlot.get();
+            const rawHash = raw.length >= 256 && raw.length <= MAX_HYGIENE_BLOCK_CHARS ? tapeHash64Hex(raw) : undefined;
+            const staticKey = rawHash ? `static_tscg\0${raw.length}:${rawHash}` : undefined;
+            const slotSkipSealKey = rawHash ? `static_tscg_skip\0${raw.length}:${rawHash}` : undefined;
+            let staticRes = staticKey ? tape.getStage2(staticKey) : undefined;
+            if (!staticRes) {
+              if (
+                isBudgetExceeded() ||
+                (immutablePrefix && sessionKey && slotSkipSealKey && hasStage2SealKey(sessionKey, slotSkipSealKey))
+              ) {
+                tscgPartialSkip = true;
+                if (immutablePrefix && sessionKey && slotSkipSealKey) {
+                  recordStage2SealKey(sessionKey, slotSkipSealKey);
+                }
+                continue;
+              }
+              const computed = compileSegmentedStaticText(raw);
+              const savedEst =
+                computed.changed && computed.text.length < raw.length
+                  ? estimateTokensSavedSourced(raw, computed.text)
+                  : undefined;
+              staticRes = {
+                text: computed.text,
+                changed: computed.changed,
+                stages: computed.changed ? ['tscg'] : [],
+                ...(savedEst
+                  ? { savedTokens: savedEst.tokens, savedTokensCharEstimated: savedEst.charEstimated }
+                  : {}),
+              };
+              if (staticKey) tape.setStage2(staticKey, staticRes);
+            }
+            if (staticRes.changed && staticRes.text.length < raw.length) {
+              const savedEst: SourcedTokenEstimate =
+                staticRes.savedTokens !== undefined
+                  ? { tokens: staticRes.savedTokens, charEstimated: staticRes.savedTokensCharEstimated === true }
+                  : estimateTokensSavedSourced(raw, staticRes.text);
+              sSlot.set(staticRes.text);
+              staticSavedChars += raw.length - staticRes.text.length;
+              staticSavedTokens += savedEst.tokens;
+              if (savedEst.charEstimated) staticCharEstimatedTokens += savedEst.tokens;
+              staticBlocks += 1;
+              stages.add('tscg');
+            }
+          }
+          if (immutablePrefix && sessionKey && !tscgRanPrior) {
+            recordStage2SealKey(
+              sessionKey,
+              tscgPartialSkip && !schemaRes.changed ? 'static:tscg:skipped' : 'static:tscg:ran',
+            );
+          }
+          recordStageTime('tscg', tTscg);
         }
-        if (staticRes.changed && staticRes.text.length < raw.length) {
-          const savedEst = estimateTokensSavedSourced(raw, staticRes.text);
-          sSlot.set(staticRes.text);
-          staticSavedChars += raw.length - staticRes.text.length;
-          staticSavedTokens += savedEst.tokens;
-          if (savedEst.charEstimated) staticCharEstimatedTokens += savedEst.tokens;
-          staticBlocks += 1;
-          stages.add('tscg');
-        }
       }
-      recordStageTime('tscg', tTscg);
     }
   }
   const stage2PolicyKey = [
@@ -1776,6 +1881,8 @@ function runWireTextEngine(args: {
 
   const origToolTexts = toolSlots.map((s) => s.getText());
   const slotStages: string[][] = toolSlots.map(() => []);
+  const stage2AppliedTexts: Array<string | undefined> = new Array(toolSlots.length);
+  const stage2SavedTokenEsts: Array<SourcedTokenEstimate | undefined> = new Array(toolSlots.length);
   let stage2SavedChars = staticSavedChars;
 
   // Stage 2: per-block deterministic cleaning (ANSI / CR / WS / JSON-unwrap / TOON / JSON / dir_tree / log / density prune).
@@ -1784,12 +1891,15 @@ function runWireTextEngine(args: {
   // unsealed mid-prefix block covered by a live breakpoint only mutates if rewrite payback beats horizon.
   const tStage2 = nowMs();
   for (let i = 0; i < toolSlots.length; i++) {
-    if (isBudgetExceeded()) break;
     const tSlot = toolSlots[i]!;
     const cur = origToolTexts[i]!;
     const origHash = tapeHash64Hex(cur);
     const stage2SlotSig = `${tSlot.refId}\0${cur.length}:${origHash}`;
     const alreadySealedStage2 = Boolean(sessionKey && hasStage2SealKey(sessionKey, stage2SlotSig));
+    // Budget cutoff skips unsealed compression work, never sealed prefix replays.
+    if (!alreadySealedStage2 && isBudgetExceeded()) {
+      continue;
+    }
     if (breakerState === 'open' && !alreadySealedStage2) {
       continue;
     }
@@ -1821,7 +1931,18 @@ function runWireTextEngine(args: {
         ...(tSlot.toolName ? { toolName: tSlot.toolName } : {}),
       };
       const fresh = cleanToolOutputCore(cur, slotOpts);
-      cleaned = { text: fresh.text, changed: fresh.changed, stages: fresh.stages };
+      const savedEst =
+        fresh.changed && fresh.text.length < cur.length
+          ? estimateTokensSavedSourced(cur, fresh.text)
+          : undefined;
+      cleaned = {
+        text: fresh.text,
+        changed: fresh.changed,
+        stages: fresh.stages,
+        ...(savedEst
+          ? { savedTokens: savedEst.tokens, savedTokensCharEstimated: savedEst.charEstimated }
+          : {}),
+      };
       if (memoKey) {
         tape.setStage2(memoKey, cleaned);
       }
@@ -1846,6 +1967,13 @@ function runWireTextEngine(args: {
       continue;
     }
     tSlot.setText(cleaned.text);
+    stage2AppliedTexts[i] = cleaned.text;
+    if (cleaned.savedTokens !== undefined) {
+      stage2SavedTokenEsts[i] = {
+        tokens: cleaned.savedTokens,
+        charEstimated: cleaned.savedTokensCharEstimated === true,
+      };
+    }
     if (sessionKey) recordStage2SealKey(sessionKey, stage2SlotSig);
     stage2SavedChars += cur.length - cleaned.text.length;
     for (const s of cleaned.stages) slotStages[i]!.push(s);
@@ -2267,7 +2395,10 @@ function runWireTextEngine(args: {
     if (final !== orig && final.length < orig.length) {
       changed = true;
       savedChars += orig.length - final.length;
-      const est = estimateTokensSavedSourced(orig, final);
+      const est =
+        final === stage2AppliedTexts[i] && stage2SavedTokenEsts[i] !== undefined
+          ? stage2SavedTokenEsts[i]!
+          : estimateTokensSavedSourced(orig, final);
       savedTokens += est.tokens;
       if (est.charEstimated) savedTokensCharEstimated += est.tokens;
       blocks += 1;
@@ -2297,17 +2428,23 @@ function runWireTextEngine(args: {
   }
 
   // Stage 5: Speculative Live-Tail Hydration (read-only over prefix; appends ONLY to trailing live turn).
+  // Under immutablePrefixHygiene, disable wire-mutating tail hydration completely because any block
+  // appended to the trailing message shifts into immutable history on Turn N+1 and busts upstream cache.
   let tailHydrated = false;
   let hydration: SourcedTokenEstimate = { tokens: 0, charEstimated: false };
   if (
+    !immutablePrefix &&
     !isBudgetExceeded() &&
     mmuStore &&
+    Boolean(sessionKey) &&
+    mmuStore.hasSessionPages(sessionKey) &&
     effectiveOpts?.appendTailHydration &&
     effectiveOpts.liveTailTexts &&
     effectiveOpts.liveTailTexts.length > 0
   ) {
     const tHyd = nowMs();
-    const recentVerbatimTexts: string[] = [];
+    const verbatimOrdered: Array<{ msgIndex: number; order: number; text: string }> = [];
+    let orderCounter = 0;
     for (const tSlot of toolSlots) {
       const t = tSlot.getText();
       if (
@@ -2315,12 +2452,16 @@ function runWireTextEngine(args: {
         !t.startsWith('[folded into ') &&
         !t.startsWith('[inkling ')
       ) {
-        recentVerbatimTexts.push(t);
+        verbatimOrdered.push({ msgIndex: tSlot.msgIndex, order: orderCounter++, text: t });
       }
     }
     if (userSlots) {
-      for (const uSlot of userSlots) recentVerbatimTexts.push(uSlot.getText());
+      for (const uSlot of userSlots) {
+        verbatimOrdered.push({ msgIndex: uSlot.msgIndex, order: orderCounter++, text: uSlot.getText() });
+      }
     }
+    verbatimOrdered.sort((a, b) => a.msgIndex - b.msgIndex || a.order - b.order);
+    const recentVerbatimTexts = verbatimOrdered.map((entry) => entry.text);
     const hyd = computeTailHydration({
       store: mmuStore,
       sessionKey,
