@@ -182,7 +182,7 @@ describe('Track F — GPT-6 Sol, Astra, Terra & Luna Savings Upgrades', () => {
     },
   );
 
-  it.each(['gpt-6-astra', 'gpt-6.2-astra'])(
+  it.each(['gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.3-astra'])(
     '%s stays 0-image text-tier, compacts medium tool outputs under OpenAI 1.0x write math, and honors cleanUserPayloads opt-out',
     async (model) => {
       expect(prefersText(model)).toBe(true);

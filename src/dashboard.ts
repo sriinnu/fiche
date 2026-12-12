@@ -3871,6 +3871,7 @@ const CURATED_MODEL_CATALOG: ReadonlyArray<{
   { id: 'gpt-5.5', label: 'GPT 5.5', family: 'OpenAI' },
   { id: 'gpt-6-astra', label: 'GPT-6 Astra', family: 'OpenAI' },
   { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', family: 'OpenAI' },
+  { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', family: 'OpenAI' },
   { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', family: 'OpenAI' },
   { id: 'gpt-6-luna', label: 'GPT-6 Luna', family: 'OpenAI' },
   { id: 'grok-4.6', label: 'Grok 4.6', family: 'xAI' },

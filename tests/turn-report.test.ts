@@ -50,6 +50,29 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
     }
   });
 
+  it.each([
+    { input: 20_000, cached: 0, usd: 0.008 },
+    { input: 20_000, cached: 18_000, usd: 0.0004 },
+    { input: 210_000, cached: 200_000, usd: 0.0008 },
+  ])('prices Astra 6.3 text savings with $input input and $cached cached tokens', ({ input, cached, usd }) => {
+    process.env.FICHE_PRICES = 'kosha';
+    const turn = computeTurnSnapshot({
+      ts: '2026-12-12T12:00:00.000Z',
+      method: 'POST',
+      path: '/v1/responses',
+      model: 'gpt-6.3-astra',
+      accounting_provider: 'openai',
+      status: 200,
+      duration_ms: 420,
+      compressed: true,
+      text_hygiene_saved_tokens: 1_000,
+      input_tokens: input,
+      cached_tokens: cached,
+    });
+    expect(turn.savedTokens).toBe(1_000);
+    expect(turn.savedUsd).toBeCloseTo(usd, 6);
+  });
+
   it('computes turn & session rollups across text-only (gpt-6-astra / gemini-4-neon) and imaged models and deduplicates via cursor', () => {
     process.env.INKLING_PRICES = 'kosha';
     const dir = makeTmpDir();
