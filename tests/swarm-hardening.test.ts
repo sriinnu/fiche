@@ -94,6 +94,19 @@ describe('swarm hardening: kosha model sync', () => {
     expect(normalizeKoshaModelBase('mistral-ocr-latest')).toBeNull();
   });
 
+  it('skips missing Kosha rows until rediscovery without removing configured prefixes', () => {
+    const snapshot: KoshaRegistrySnapshot = {
+      models: [
+        { providerId: 'deepseek', modelId: 'deepseek-v4-pro', missingRunCount: 1 },
+        { providerId: 'anthropic', modelId: 'claude-fable-5', missingRunCount: 0 },
+      ],
+      providers: [{ id: 'xai', models: [{ id: 'grok-4.20', missingRunCount: 2 }] }],
+    };
+    const result = extractKoshaModelBases(snapshot, { providers: ['deepseek', 'anthropic', 'xai'] });
+    expect(result.bases).toEqual(['claude-fable-5']);
+    expect(mergeModelBases(['deepseek'], result.bases, false).merged).toContain('deepseek');
+  });
+
   it('extracts deduplicated prefix-collapsed chat bases from both Kosha shapes and merges cleanly', () => {
     const snapshot: KoshaRegistrySnapshot = {
       models: [

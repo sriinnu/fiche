@@ -4,6 +4,12 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.3
+
+- FicheBar and the dashboard now list `gpt-6.3-astra` as a text model. The December 11 Kosha snapshot prices its input, cache reads and long-context usage so compressed turns can show estimated savings.
+- `fiche models sync-kosha` skips models marked missing from discovery. Pricing keeps historical rates for earlier usage and normalizes DeepSeek V3 identifiers.
+- To compare a turn with a daemon using Kosha prices, run `FICHE_PRICES=kosha fiche turn-report --json --no-update-cursor`. The standalone CLI otherwise defaults to legacy prices.
+
 ## 0.21.2
 
 - **Daemon Stability & Busy-Guard Self-Heal (`src/self-heal.ts`, `src/node.ts`, `apps/macos-bar/`)**:

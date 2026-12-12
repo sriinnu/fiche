@@ -55,7 +55,7 @@ npm install -g @sriinnu/fiche@latest     # or github:sriinnu/fiche
 #    Zero-config applies default `FICHE_MODELS=claude-fable-5,gemini`;
 #    recommended: enable kosha pricing + all coding models (or save in ~/.config/fiche/config.json):
 FICHE_PRICES=kosha FICHE_TEXT_HYGIENE=on \
-FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,claude-opus-5-5,deepseek,kimi,glm,grok" \
+FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,gpt-6.3-astra,claude-opus-5-5,deepseek,kimi,glm,grok" \
 fiche
 
 # 3. Connect your coding agent CLI, desktop app, or multi-provider swarm via warp (preserves native auth & fails open if daemon stops)
@@ -222,6 +222,8 @@ Each invocation writes an isolated folder containing `page-*.png` (reflowed micr
 | `FICHE_LOG` | `~/.fiche/events.jsonl` | Local JSONL event log path (falls back to `~/.inkling/events.jsonl`) |
 | `FICHE_ALLOWED_HOSTS` | loopback + registered hosts | Extra trusted `Host`/`Origin` names (`*` disables checks) |
 
+`fiche models sync-kosha` skips models that Kosha kept in its manifest after they disappeared from discovery. They become eligible again when rediscovered. The default merge keeps existing entries.
+
 Example `~/.config/fiche/config.json` for a multi-provider swarm (or run `kosha update && fiche models sync-kosha --apply` to populate `models` automatically):
 
 ```json
@@ -245,6 +247,7 @@ Example `~/.config/fiche/config.json` for a multi-provider swarm (or run `kosha 
     "gemini",
     "gpt-6-astra",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "gpt-6.1-sol",
     "gpt-6.2-sol",
     "gpt-5.6-sol",

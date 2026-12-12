@@ -156,6 +156,16 @@ export function generate(registry: KoshaSnapshot): string {
     const ch = changes(p.changes); if (ch) row.chg = ch;
     const id = normalizeModelId(modelId);
     if (!id) continue;
+    // Kosha folds due changes into current rates. Keep the 2026-11-17
+    // snapshot's dated step so historical replays still bill November at
+    // the old rates. Only reconstruct a step whose new rates match exactly.
+    const cutoff = Date.parse('2026-12-01T08:00:00Z');
+    if (provider === 'google' && (id === 'gemini-4-argon' || id === 'gemini-4-carbon')
+      && Number(registry.discoveredAt) >= cutoff && row.in === 4 && row.out === 20
+      && row.cr === 0.2 && row.cw === 4 && !ch?.some(c => Number(c.at) <= cutoff)) {
+      row.chg = [{ at: cutoff, in: row.in, out: row.out, cr: row.cr, cw: row.cw }, ...(ch ?? [])];
+      Object.assign(row, { in: 2, out: 10, cr: 0.1, cw: 2 });
+    }
     const prev = rows.get(id);
     if (prev && PROVIDERS.indexOf(prev.provider) <= rank) continue;
     rows.set(id, { provider, row });

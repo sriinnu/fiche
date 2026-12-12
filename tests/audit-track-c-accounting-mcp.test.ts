@@ -679,6 +679,11 @@ describe('Track C audit: accounting honesty, dashboard, sessions & MCP parity', 
       const grokCal = modelsBody.catalog.find((m) => m.id === 'grok-4.6');
       expect(fable?.engine_mode).toBe('hybrid');
       expect(opus55?.engine_mode).toBe('text');
+      expect(modelsBody.catalog.find((m) => m.id === 'gpt-6.3-astra')).toMatchObject({
+        label: 'GPT-6.3 Astra',
+        family: 'OpenAI',
+        engine_mode: 'text',
+      });
       expect(grokCal?.engine_mode).toBe('optical');
 
       // Singleflight + mtime/size/ino cache on /api/stats.json, /api/sessions.json & claudeCodeMap

@@ -34,6 +34,7 @@
 import { CACHE_CREATE_RATE, CACHE_READ_RATE } from './baseline.js';
 import { readBrandEnv } from './env.js';
 import { envPricingOverride, hasOwnPricingProfile, resolveGptProfile } from './gpt-model-profiles.js';
+import { FIRST_MISSING_AT, PREVIOUS_PRICES } from './price-history.js';
 import { normalizeModelId } from './price-id.js';
 import { PRICES, PRICE_ALIASES, PRICE_SNAPSHOT, type PriceRow } from './prices.generated.js';
 
@@ -77,29 +78,32 @@ export function priceMode(): 'legacy' | 'kosha' {
   return raw.trim().toLowerCase() === 'kosha' ? 'kosha' : 'legacy';
 }
 
-const PRICE_ROW_CACHE = new Map<string, PriceRow | null>();
+const PRICE_KEY_CACHE = new Map<string, string | null>();
+const PRICE_KEYS = [...Object.keys(PRICES), ...Object.keys(PREVIOUS_PRICES)];
 
 /** The snapshot row for a model: exact normalised id, then a kosha alias, then
  *  the longest snapshot id that prefixes it at a `-` boundary (a `-codex` or
  *  `-latest` variant prices as its base). */
-export function priceRowFor(model: string | null | undefined): PriceRow | undefined {
+export function priceRowFor(model: string | null | undefined, at?: number): PriceRow | undefined {
   const id = normalizeModelId(model);
   if (!id) return undefined;
-  const cached = PRICE_ROW_CACHE.get(id);
-  if (cached !== undefined) return cached ?? undefined;
-  const exact = PRICES[id] ?? (PRICE_ALIASES[id] ? PRICES[PRICE_ALIASES[id]!] : undefined);
-  let resolved: PriceRow | undefined = exact;
-  if (!resolved) {
-    let best: string | undefined;
-    for (const key of Object.keys(PRICES)) {
-      if (id.startsWith(key + '-') && (best === undefined || key.length > best.length)) best = key;
+  // Cache the most specific key, not its time-dependent price. A missing
+  // Realtime variant must still outrank the cheaper base for -latest.
+  let key = PRICE_KEY_CACHE.get(id);
+  if (key === undefined) {
+    if (Object.hasOwn(PRICES, id) || Object.hasOwn(PREVIOUS_PRICES, id)) key = id;
+    else if (Object.hasOwn(PRICE_ALIASES, id)) key = PRICE_ALIASES[id]!;
+    else {
+      key = null;
+      for (const candidate of PRICE_KEYS) {
+        if ((!key || candidate.length > key.length) && id.startsWith(candidate + '-')) key = candidate;
+      }
     }
-    resolved = best ? PRICES[best] : undefined;
+    if (PRICE_KEY_CACHE.size < 512) PRICE_KEY_CACHE.set(id, key);
   }
-  if (PRICE_ROW_CACHE.size < 512) {
-    PRICE_ROW_CACHE.set(id, resolved ?? null);
-  }
-  return resolved;
+  if (!key) return undefined;
+  if (at !== undefined && at < FIRST_MISSING_AT && PREVIOUS_PRICES[key]) return PREVIOUS_PRICES[key];
+  return PRICES[key];
 }
 
 /** The row as billed under `ctx`: due dated changes applied, then the band the
@@ -176,14 +180,14 @@ function legacyTtlWriteRate(profileWrite: number | undefined, ttlSec: number | u
   return baseWrite;
 }
 
-function profileRates(model: string | undefined, ttlSec?: number): PriceRates | null {
+function profileRates(model: string | undefined, { ttlSec, at }: PriceContext = {}): PriceRates | null {
   // Never price a model with another provider's formula: an id whose profile
   // is only DEFAULT_GPT_PROFILE's OpenAI fallback has no own-family profile.
   // If it has a verified row in the built-in kosha price table (e.g.
   // gemini-2.5-pro, deepseek-chat), use those published ratios in legacy mode;
   // otherwise it is unpriced.
   if (!hasOwnPricingProfile(model)) {
-    return ratesFromRow(effectiveRow(priceRowFor(model), { ttlSec }), ttlSec) ?? null;
+    return ratesFromRow(effectiveRow(priceRowFor(model, at), { ttlSec, at }), ttlSec) ?? null;
   }
   const profile = resolveGptProfile(model);
   return {
@@ -214,9 +218,9 @@ function memoizedEnvPricingOverride(model: string | null | undefined) {
 /** Kosha-mode ratios with their source; env fields override field by field. */
 function koshaRates(model: string | undefined, ctx: PriceContext = {}): { rates: PriceRates; source: PriceSource } | undefined {
   const env = memoizedEnvPricingOverride(model);
-  const fromRow = ratesFromRow(effectiveRow(priceRowFor(model), ctx), ctx.ttlSec);
+  const fromRow = ratesFromRow(effectiveRow(priceRowFor(model, ctx.at), ctx), ctx.ttlSec);
   if (!env) return fromRow ? { rates: fromRow, source: 'kosha' } : undefined;
-  const base = fromRow ?? profileRates(model);
+  const base = fromRow ?? profileRates(model, { at: ctx.at });
   const read = env.cacheReadRate ?? base?.read;
   const write = env.cacheWriteRate ?? base?.write;
   const output = env.outputRate ?? base?.output;
@@ -248,7 +252,7 @@ export function resolvePricing(model: string | undefined, ctx?: PriceContext): R
     if (!k) return UNPRICED;
     return { priced: true, source: k.source as Exclude<PriceSource, 'unpriced'>, rates: k.rates };
   }
-  const rates = profileRates(model, ctx?.ttlSec);
+  const rates = profileRates(model, ctx);
   return rates ? { priced: true, source: 'legacy', rates } : UNPRICED;
 }
 
@@ -309,7 +313,7 @@ export function anthropicReadRate(model: string | undefined, ctx?: PriceContext)
  */
 export function anthropicWriteRate5m(model: string | undefined, ctx?: PriceContext): number {
   if (priceMode() === 'kosha') {
-    const row = effectiveRow(priceRowFor(model), ctx);
+    const row = effectiveRow(priceRowFor(model, ctx?.at), ctx);
     if (row?.cwb === 'as-input') return 1;
   }
   return CACHE_CREATE_RATE;
@@ -320,7 +324,7 @@ export function anthropicWriteRate5m(model: string | undefined, ctx?: PriceConte
  *  the model is unpriced. */
 export function inputUsdPerMtok(model: string | undefined, ctx?: PriceContext): number | undefined {
   if (priceMode() === 'legacy' || !koshaRates(model, ctx)) return undefined;
-  const row = effectiveRow(priceRowFor(model), ctx);
+  const row = effectiveRow(priceRowFor(model, ctx?.at), ctx);
   return row && row.in > 0 ? row.in : undefined;
 }
 
@@ -382,7 +386,7 @@ export function evaluateCliffAvoidance(
   },
 ): CliffSavingsEval | null {
   if (priceMode() === 'legacy') return null;
-  const baseRow = priceRowFor(model);
+  const baseRow = priceRowFor(model, args.at);
   if (!baseRow) return null;
   const { promptTokensBefore: beforeTok, promptTokensAfter: afterTok } = args;
   if (!(beforeTok > afterTok) || afterTok < 0) return null;
@@ -446,7 +450,7 @@ export function estimateBillUsd(
   },
 ): number | undefined {
   if (priceMode() === 'legacy') return undefined;
-  const base = priceRowFor(model);
+  const base = priceRowFor(model, args.at);
   if (!base || memoizedEnvPricingOverride(model ?? undefined)) return undefined;
   const totalPrompt =
     args.promptTokens ??

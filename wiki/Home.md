@@ -10,7 +10,9 @@
 
 # `fiche` Wiki
 
-Welcome to the **`fiche`** technical handbook — *microfiche for coding agents*.
+[Fiche v0.21.3](https://github.com/sriinnu/fiche/releases/tag/v0.21.3) · [npm](https://www.npmjs.com/package/@sriinnu/fiche/v/0.21.3) · [Changelog](../CHANGELOG.md#0213)
+
+For GPT-6.3 Astra, see [Codex setup](./Coding-Agents-Setup.md) and [how to compare raw and cache-weighted savings](./Prefix-Cache-Safety-and-Pricing.md#checking-astra-savings).
 
 `fiche` is a <5 ms local/edge context compiler and proxy for Claude Code, OpenAI Codex, Antigravity / Gemini, DeepSeek, Kimi, GLM, and Grok. Every transformation is deterministic, append-only prefix-cache safe, edit-preserving, and runs without any `node:` dependencies in its core engine.
 

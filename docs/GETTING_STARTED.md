@@ -73,7 +73,7 @@ Zero-config starts with `FICHE_MODELS=claude-fable-5,gemini` so only empirically
 ```bash
 FICHE_PRICES=kosha \
 FICHE_TEXT_HYGIENE=on \
-FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,claude-opus-5-5,deepseek,kimi,glm,grok" \
+FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,gpt-6.3-astra,claude-opus-5-5,deepseek,kimi,glm,grok" \
 fiche
 ```
 
@@ -86,6 +86,7 @@ Or persist your model list in `~/.config/fiche/config.json`:
     "gemini",
     "gpt-6-astra",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "claude-opus-5-5",
     "deepseek",
     "kimi",
@@ -167,7 +168,7 @@ Build and install the native macOS 14+ SwiftUI menubar companion ([apps/macos-ba
    ```bash
    fiche warp -- codex
    ```
-   `fiche` automatically routes `api.openai.com` and `chatgpt.com/backend-api/codex/responses`, strips unsupported `prompt_cache_breakpoint` fields, and routes `gpt-6-astra` / `gpt-6.2-astra` through the 4-layer text engine (`0` images).
+   `fiche` automatically routes `api.openai.com` and `chatgpt.com/backend-api/codex/responses`, strips unsupported `prompt_cache_breakpoint` fields, and routes `gpt-6-astra`, `gpt-6.2-astra` and `gpt-6.3-astra` through the 4-layer text engine (`0` images).
 2. **Or explicit base URL / Codex profile (`~/.codex/config.toml`):**
    ```bash
    OPENAI_BASE_URL=http://127.0.0.1:47821/v1 codex
