@@ -15,7 +15,9 @@ export function normalizeModelId(model: string | null | undefined): string {
   if (colon >= 0) m = m.slice(0, colon);
   m = m
     .replace(/^(?:[a-z]{2}\.)?anthropic\./, '')
-    .replace(/-v\d+$/, '')
+    // Only strip the Claude transport revision. DeepSeek V3 is a model,
+    // and a bare "deepseek" entry would price every unknown family member.
+    .replace(/^(claude-.+)-v\d+$/, '$1')
     .replace(/@\d{8}$/, '')
     .replace(/-\d{4}-\d{2}-\d{2}$/, '')
     .replace(/-\d{8}$/, '');

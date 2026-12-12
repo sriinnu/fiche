@@ -19,6 +19,7 @@ export interface KoshaRegistryModel {
   readonly providerId?: string;
   readonly mode?: string | null;
   readonly status?: string | null;
+  readonly missingRunCount?: number;
 }
 
 export interface KoshaRegistryProviderBlock {
@@ -160,6 +161,8 @@ function iterSnapshotModels(
 ): Array<{ providerRaw: string; modelRaw: string; mode: string; status: string }> {
   const out: Array<{ providerRaw: string; modelRaw: string; mode: string; status: string }> = [];
   const push = (m: KoshaRegistryModel, fallbackProvider?: string) => {
+    // Kosha retains absent models for historical pricing for up to 30 days.
+    if ((m.missingRunCount ?? 0) > 0) return;
     const modelRaw = String(m.modelId ?? m.id ?? '').trim();
     const providerRaw = String(m.providerId ?? m.provider ?? fallbackProvider ?? '').trim();
     if (!modelRaw || !providerRaw) return;

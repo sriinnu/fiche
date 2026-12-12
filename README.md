@@ -222,6 +222,8 @@ Each invocation writes an isolated folder containing `page-*.png` (reflowed micr
 | `FICHE_LOG` | `~/.fiche/events.jsonl` | Local JSONL event log path (falls back to `~/.inkling/events.jsonl`) |
 | `FICHE_ALLOWED_HOSTS` | loopback + registered hosts | Extra trusted `Host`/`Origin` names (`*` disables checks) |
 
+`fiche models sync-kosha` skips models that Kosha kept in its manifest after they disappeared from discovery. They become eligible again when rediscovered. The default merge keeps existing entries.
+
 Example `~/.config/fiche/config.json` for a multi-provider swarm (or run `kosha update && fiche models sync-kosha --apply` to populate `models` automatically):
 
 ```json

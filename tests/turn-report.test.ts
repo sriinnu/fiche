@@ -123,13 +123,13 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
     expect(astraSnap.cliffAvoidedAt).toBe(272_000);
     expect(astraSnap.stages).toEqual(['tscg', 'casi_delta', 'acdc_epoch']);
 
-    // Verify Gemini 4 Neon (latest row, unpriced model still reports tokens + cache cleanly)
+    // Verify Gemini 4 Neon (6,100 tokens at the cached rate of $0.15 per million)
     const first = readTurnReport(eventsFile, { cursorFile, updateCursor: true });
     expect(first.hasNewTurn).toBe(true);
     expect(first.lastTurn?.model).toBe('gemini-4-neon');
     expect(first.lastTurn?.savedTokens).toBe(6100);
     expect(first.lastTurn?.cacheHitPct).toBe(90);
-    expect(first.lastTurn?.savedUsd).toBe(0);
+    expect(first.lastTurn?.savedUsd).toBeCloseTo(0.000915, 9);
     expect(first.session.turns).toBe(1);
 
     const agy1 = formatAgyHookJson(first) as {
@@ -147,7 +147,7 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
     expect(second.hasNewTurn).toBe(false);
     expect(formatAgyHookJson(second)).toEqual({});
 
-    expect(formatClaudeStatusLine(first)).toContain('gemini-4-neon -6.10k tok | 90% cache');
+    expect(formatClaudeStatusLine(first)).toContain('gemini-4-neon -6.10k tok (-$0.0009) | 90% cache');
     expect(formatCliLine(first)).toContain('tscg+casi_dup');
 
     // CLI runner handles json and unknown option cleanly

@@ -53,8 +53,6 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
     for (const mode of ['kosha', 'legacy'] as const) {
       process.env.INKLING_PRICES = mode;
       const unpricedIds = [
-        'gemini-4-neon-high',
-        'gemini-4-neon-xhigh',
         'gemini-flash-worker-agy',
         'gemini-pro-orchestrator-neon',
         'mystery-vendor-x1',
@@ -74,14 +72,14 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
     }
 
     process.env.INKLING_PRICES = 'kosha';
-    setAllowedModelBases(['gemini', 'gemini-4-neon-high']);
-    expect(gateRatesFor('gemini-4-neon-high')).toBeNull();
+    setAllowedModelBases(['gemini', 'gemini-flash-worker-agy']);
+    expect(gateRatesFor('gemini-flash-worker-agy')).toBeNull();
 
     const dash = new DashboardState();
     dash.update({
       method: 'POST',
-      path: '/google-ai-studio/v1beta/models/gemini-4-neon-high:streamGenerateContent',
-      model: 'gemini-4-neon-high',
+      path: '/google-ai-studio/v1beta/models/gemini-flash-worker-agy:streamGenerateContent',
+      model: 'gemini-flash-worker-agy',
       accountingProvider: 'google',
       status: 200,
       durationMs: 40,
@@ -119,7 +117,7 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
     expect(stats.saved_usd).toBe(0);
     expect(stats.raw_saved_tokens).toBe(12_000);
     expect(stats.pricing_assumptions.usd_unpriced_requests).toBe(1);
-    const bm = stats.by_model['gemini-4-neon-high']!;
+    const bm = stats.by_model['gemini-flash-worker-agy']!;
     expect(bm.priced).toBe(false);
     expect(bm.price_source).toBe('unpriced');
     expect(bm.saved_tokens).toBe(0);
@@ -134,7 +132,7 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
     const textVal = big;
     let mutated = false;
     const res = planAndApplyTextEpochs({
-      model: 'gemini-4-neon-high',
+      model: 'gemini-flash-worker-agy',
       totalMessages: 10,
       totalPromptTokens: 20_000,
       msgTotalTokens: new Array(10).fill(2_000),
@@ -242,8 +240,8 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
     expect(info.opticalOutcome).toBe('not_eligible');
     expect(info.hygieneOutcome).toBe('no_change');
     expect(info.reason).toBe('hygiene_no_change');
-    expect(info.priced).toBe(false);
-    expect(info.priceSource).toBe('unpriced');
+    expect(info.priced).toBe(true);
+    expect(info.priceSource).toBe('kosha');
 
     const tracked = toTrackEvent({
       method: 'POST',
@@ -257,8 +255,8 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
     expect(tracked.scope).toBe('hygiene_only');
     expect(tracked.optical_outcome).toBe('not_eligible');
     expect(tracked.hygiene_outcome).toBe('no_change');
-    expect(tracked.priced).toBe(false);
-    expect(tracked.price_source).toBe('unpriced');
+    expect(tracked.priced).toBe(true);
+    expect(tracked.price_source).toBe('kosha');
 
     expect(resolveScope({ compressEnabled: true, imageThisRequest: false, hygieneEligible: false })).toBe('out_of_scope');
     expect(

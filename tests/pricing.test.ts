@@ -32,7 +32,8 @@ describe('pricing resolver (historical values pinned)', () => {
       write: 1,
       output: 3.96 / 1.32,
     });
-    expect(resolvePriceRates('deepseek-chat')).toBeNull();
+    expect(resolvePriceRates('deepseek-chat')?.read).toBeCloseTo(0.1);
+    expect(resolvePriceRates('mystery-model-9')).toBeNull();
     expect(resolvePriceRates(undefined)).toBeNull();
   });
 });
@@ -80,13 +81,15 @@ describe('gate functions honour the rates they are given', () => {
 
 import { afterEach, beforeEach } from 'vitest';
 import { normalizeModelId } from '../src/core/price-id.js';
-import { effectiveRow, inputUsdPerMtok, priceMode, priceRowFor, priceSourceFor, ratesFromRow } from '../src/core/pricing.js';
+import { effectiveRow, estimateBillUsd, inputUsdPerMtok, priceMode, priceRowFor, priceSourceFor, ratesFromRow } from '../src/core/pricing.js';
 import { PRICES } from '../src/core/prices.generated.js';
 import { generate } from '../scripts/gen-prices.js';
 import { requestCacheTtlSec, transformRequest } from '../src/core/transform.js';
 
 describe('normalizeModelId', () => {
   it.each([
+    ['deepseek-v3', 'deepseek-v3'],
+    ['text-embedding-ada-002-v2', 'text-embedding-ada-002-v2'],
     ['claude-opus-5-5[1m]', 'claude-opus-5-5'],
     ['anthropic/claude-opus-5-5', 'claude-opus-5-5'],
     ['Claude-Opus-5-5-20260922', 'claude-opus-5-5'],
@@ -132,6 +135,19 @@ describe('gen-prices', () => {
     expect(out).not.toContain('free-thing');
     expect(out).not.toContain('not-served');
     expect(out).toContain('"opus": "claude-opus-5-5"');
+  });
+
+  it('preserves the known December step without rewriting other prices or earlier snapshots', () => {
+    const cutoff = Date.parse('2026-12-01T08:00:00Z');
+    const render = (discoveredAt: number, inputPerMillion: number) => generate({
+      discoveredAt, models: [{
+        id: 'gemini-4-argon', provider: 'google', originProvider: 'google',
+        pricing: { inputPerMillion, outputPerMillion: 20, cacheReadPerMillion: 0.2, cacheWritePerMillion: 4 },
+      }],
+    });
+    expect(render(cutoff, 4)).toContain('"chg":[{"at":1796112000000,"in":4');
+    expect(render(cutoff - 1, 4)).not.toContain('"chg":');
+    expect(render(cutoff, 5)).toContain('"in":5');
   });
 
   it('is deterministic', () => {
@@ -261,7 +277,23 @@ describe('INKLING_PRICES=kosha', () => {
     }
   });
 
+  it('keeps missing models for older bills without substituting a current parent price', () => {
+    const cutoff = Date.parse('2026-12-11T21:37:16.268Z');
+    const realtime = 'alibaba/qwen3-omni-flash-realtime';
+    const usage = { uncachedTokens: 1e6, outputTokens: 1e6 };
+    for (const id of [realtime, realtime + '-latest']) {
+      expect(estimateBillUsd(id, usage)).toBeUndefined();
+      expect(estimateBillUsd(id, { ...usage, at: cutoff - 1 })).toBeCloseTo(2.51);
+      expect(estimateBillUsd(id, { ...usage, at: cutoff })).toBeUndefined();
+    }
+    expect(priceRowFor('qwen3-omni-flash')?.in).toBe(0.43);
+    expect(inputUsdPerMtok('deep-research-pro-preview-12-2025', { at: cutoff - 1 })).toBe(2);
+    expect(inputUsdPerMtok('deep-research-pro-preview-12-2025')).toBeUndefined();
+  });
+
   it('finds dated, bracketed, vendor-pathed, aliased and suffixed ids', () => {
+    expect(priceRowFor('deepseek-v3')?.in).toBe(0.27);
+    expect(priceRowFor('deepseek-unknown-test')).toBeUndefined();
     const opus = priceRowFor('claude-opus-5-5');
     for (const m of ['claude-opus-5-5[1m]', 'anthropic/claude-opus-5-5', 'claude-opus-5-5-20260922', 'opus']) {
       expect(priceRowFor(m), m).toBe(opus);
