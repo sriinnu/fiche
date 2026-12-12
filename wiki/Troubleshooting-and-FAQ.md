@@ -3,7 +3,7 @@
 ### 1. Why did a model receive compressed text instead of optical PNG images?
 Check `fiche-mcp`'s `check_model` tool or `FICHE_MODELS`:
 - Strong verified bitmap readers (`claude-fable-5`, vision Gemini tiers, opt-in `gpt-5.6-sol` / `gpt-6.x-sol`) receive **Optical Microfiche PNGs + FactSheets**.
-- Fast/coding text models (`claude-opus-5-5`, `gpt-6-astra`, `gpt-6.2-astra`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `deepseek`, `kimi`, `glm`, `grok`) are routed to the **4-Layer Deterministic Text Compiler** (`readerTier === 'text'`) to guarantee zero OCR recall degradation.
+- Fast/coding text models (`claude-opus-5-5`, `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `deepseek`, `kimi`, `glm`, `grok`) are routed to the **4-Layer Deterministic Text Compiler** (`readerTier === 'text'`) to guarantee zero OCR recall degradation.
 - To test optical imaging on any model anyway, set `FICHE_FORCE_IMAGES=1` (or enable via the Live Dashboard).
 
 ### 2. Why did the proxy return HTTP `403` or `421`?

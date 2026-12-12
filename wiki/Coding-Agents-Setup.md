@@ -22,7 +22,7 @@ Recommended local proxy startup with multi-provider scope and `kosha` cliff/cach
 
 ```bash
 FICHE_PRICES=kosha \
-FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,gpt-6.1-sol,gpt-5.6-sol,deepseek,kimi,glm,grok" \
+FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,gpt-6.3-astra,gpt-6.1-sol,gpt-5.6-sol,deepseek,kimi,glm,grok" \
 fiche
 ```
 
@@ -97,7 +97,7 @@ fiche warp -- codex
 OPENAI_BASE_URL=http://127.0.0.1:47821/v1 codex
 ```
 
-- `gpt-6-astra` / `gpt-6.2-astra` route automatically through the 4-layer deterministic text engine (`TSCG + TOON + CASI + ACDC`).
+- `gpt-6-astra`, `gpt-6.2-astra` and `gpt-6.3-astra` route automatically through the 4-layer deterministic text engine (`TSCG + TOON + CASI + ACDC`).
 - `gpt-6.1-sol` / `gpt-6.2-sol` / `gpt-5.6-sol` support optical microfiche rendering when opted in via `FICHE_MODELS`.
 
 ### MCP Server (`~/.codex/config.toml`)

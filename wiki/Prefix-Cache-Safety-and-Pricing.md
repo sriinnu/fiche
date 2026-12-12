@@ -21,3 +21,16 @@ In multi-turn coding agents, 85–95% of billed tokens are KV-cache hits (`0.05�
 Set `FICHE_PRICES=kosha` (or use built-in snapshot rows) to enable exact model-band pricing (`cache read`, `5m` vs `1h` `cache write`, output ratio, and long-context pricing cliffs):
 - `resolvePriceRates(model, ctx)` + `evaluateCliffAvoidance(...)` quantify when crossing a provider's long-context cliff (e.g., 200K tokens on 2×–4× tier transitions) pays back epoch sealing immediately on turn 1.
 - When a cliff is avoided, `fiche` records `cliffAvoided` in `TrackEvent` and emits `x-fiche-cliff-saved-usd` downstream.
+
+## Checking Astra savings
+
+`gpt-6.3-astra` uses text compression. To compare the latest turn with a daemon using Kosha prices, run the CLI with the same pricing mode. The standalone CLI defaults to legacy pricing.
+
+```sh
+FICHE_PRICES=kosha fiche turn-report --json --no-update-cursor
+curl -fsS http://127.0.0.1:47821/proxy-stats | jq '.by_model_today["gpt-6.3-astra"]'
+```
+
+The first command reports one turn. The second reports the local day. In the daily row, `raw_saved_tokens` counts input removed before cache discounts. `saved_tokens` expresses the change in full-price input token equivalents. `saved_usd` estimates the cost difference. For example, 1,000 tokens removed from a cached prefix at $0.40 per million save an estimated $0.0004.
+
+If raw savings rise while `priced` is false, check `pricing_assumptions.price_snapshot` in the same response. A daemon started before an upgrade can still be using its previous snapshot. Check `fiche status` and wait for active requests to finish before restarting.

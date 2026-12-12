@@ -55,7 +55,7 @@ npm install -g @sriinnu/fiche@latest     # or github:sriinnu/fiche
 #    Zero-config applies default `FICHE_MODELS=claude-fable-5,gemini`;
 #    recommended: enable kosha pricing + all coding models (or save in ~/.config/fiche/config.json):
 FICHE_PRICES=kosha FICHE_TEXT_HYGIENE=on \
-FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,claude-opus-5-5,deepseek,kimi,glm,grok" \
+FICHE_MODELS="claude-fable-5,gemini,gpt-6-astra,gpt-6.2-astra,gpt-6.3-astra,claude-opus-5-5,deepseek,kimi,glm,grok" \
 fiche
 
 # 3. Connect your coding agent CLI, desktop app, or multi-provider swarm via warp (preserves native auth & fails open if daemon stops)
@@ -247,6 +247,7 @@ Example `~/.config/fiche/config.json` for a multi-provider swarm (or run `kosha 
     "gemini",
     "gpt-6-astra",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "gpt-6.1-sol",
     "gpt-6.2-sol",
     "gpt-5.6-sol",
