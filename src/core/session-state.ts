@@ -111,6 +111,10 @@ const PERSIST_DEBOUNCE_MS = 250;
 
 /** Maximum sealed epoch keys retained per session (head-retaining cap so epoch_0 is never evicted). */
 const SEALED_EPOCH_KEYS_MAX = 512;
+// A timing part on every exec must never displace a payload rewrite.
+const STAGE2_LIMITS = { sealedStage2SlotKeys: SEALED_EPOCH_KEYS_MAX, sealedExecHeaders: 1024 };
+type Stage2SealField = keyof typeof STAGE2_LIMITS;
+const STAGE2_FIELDS = Object.keys(STAGE2_LIMITS) as Stage2SealField[];
 
 /** Maximum pinned skill names retained per session. */
 const PINNED_SKILLS_MAX = 32;
@@ -172,13 +176,15 @@ interface ScopedLivenessRecord {
   lastTurnTsMs?: number;
 }
 
-interface SessionRecord extends ScopedLivenessRecord {
+interface SessionRecord<Seals = Set<string>> extends ScopedLivenessRecord {
   primaryScope?: string;
   livenessScopes?: Record<string, ScopedLivenessRecord>;
   /** Sticky sealed LSM/ACDC text epoch keys (head-retained up to 512 keys). */
   sealedEpochKeys?: string[];
   /** Sticky sealed Stage-2 text hygiene & frontier optical slot keys (head-retained up to 512 keys). */
-  sealedStage2SlotKeys?: string[];
+  sealedStage2SlotKeys?: Seals;
+  /** Fixed-size fingerprints, one per rewritten Codex timing part. */
+  sealedExecHeaders?: Seals;
   /** Session-pinned skill names (capped to 32 names) for cache prefix stability. */
   pinnedSkills?: string[];
   /** Hash of the skill catalog under which `pinnedSkills` were chosen. */
@@ -195,6 +201,7 @@ interface SessionRecord extends ScopedLivenessRecord {
 
 /** One thread's last-sent request, as fingerprints (see prefix-attribution.ts). */
 export interface PrefixLedgerEntry {
+  readonly wire: PrefixWire;
   readonly inbound: PrefixFingerprint;
   readonly outbound: PrefixFingerprint;
 }
@@ -261,7 +268,7 @@ let store: SessionStateStore | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let dirty = false;
 
-interface PersistedRecord extends SessionRecord {
+interface PersistedRecord extends SessionRecord<string[]> {
   key: string;
 }
 
@@ -450,8 +457,10 @@ function validRecord(entry: unknown, nowMs: number): SessionRecord | undefined {
   if (isBool(e.everCacheAlive)) rec.everCacheAlive = e.everCacheAlive;
   const sealed = sanitizeStringArray(e.sealedEpochKeys, SEALED_EPOCH_KEYS_MAX, false);
   if (sealed) rec.sealedEpochKeys = sealed;
-  const stage2Sealed = sanitizeStringArray(e.sealedStage2SlotKeys, SEALED_EPOCH_KEYS_MAX, false);
-  if (stage2Sealed) rec.sealedStage2SlotKeys = stage2Sealed;
+  for (const field of STAGE2_FIELDS) {
+    const keys = sanitizeStringArray(e[field], STAGE2_LIMITS[field], false);
+    if (keys) rec[field] = new Set(keys);
+  }
   const skills = sanitizeStringArray(e.pinnedSkills, PINNED_SKILLS_MAX, false);
   if (skills) rec.pinnedSkills = skills;
   if (typeof e.pinnedSkillCatalogHash === 'string' && e.pinnedSkillCatalogHash !== '') {
@@ -547,8 +556,8 @@ export function serializeSessionState(nowMs: number = Date.now()): string {
     if (rec.sealedEpochKeys && rec.sealedEpochKeys.length > 0) {
       item.sealedEpochKeys = rec.sealedEpochKeys.slice(0, SEALED_EPOCH_KEYS_MAX);
     }
-    if (rec.sealedStage2SlotKeys && rec.sealedStage2SlotKeys.length > 0) {
-      item.sealedStage2SlotKeys = rec.sealedStage2SlotKeys.slice(0, SEALED_EPOCH_KEYS_MAX);
+    for (const field of STAGE2_FIELDS) {
+      if (rec[field]?.size) item[field] = [...rec[field]];
     }
     if (rec.pinnedSkills && rec.pinnedSkills.length > 0) {
       item.pinnedSkills = rec.pinnedSkills.slice(0, PINNED_SKILLS_MAX);
@@ -826,36 +835,30 @@ export function hasSealedEpochKey(
   return Boolean(rec?.sealedEpochKeys?.includes(epochKey));
 }
 
-/**
- * Record a Stage-2 text-hygiene or hybrid optical slot seal key (head-retaining
- * cap 512) so any compression performed at the uncached frontier replays
- * bit-identically once downstream cache_control breakpoints cover that slot.
- */
+/** Keep the first rewrites stable when a later cache breakpoint covers them. */
 export function recordStage2SealKey(
   sessionKey: string | undefined,
   slotKey: string,
-): void {
-  if (!sessionKey || !slotKey) return;
+  field: Stage2SealField = 'sealedStage2SlotKeys',
+): boolean {
+  if (!sessionKey || !slotKey) return false;
   const rec = touch(sessionKey);
   if (rec.lastSeenMs <= 0) rec.lastSeenMs = Date.now();
-  if (!rec.sealedStage2SlotKeys) {
-    rec.sealedStage2SlotKeys = [slotKey];
-    scheduleSave();
-    return;
-  }
-  if (rec.sealedStage2SlotKeys.includes(slotKey)) return;
-  if (rec.sealedStage2SlotKeys.length >= SEALED_EPOCH_KEYS_MAX) return;
-  rec.sealedStage2SlotKeys.push(slotKey);
+  const keys = rec[field] ??= new Set<string>();
+  if (keys.has(slotKey)) return true;
+  if (keys.size >= STAGE2_LIMITS[field]) return false;
+  keys.add(slotKey);
   scheduleSave();
+  return true;
 }
 
 export function hasStage2SealKey(
   sessionKey: string | undefined,
   slotKey: string,
+  field: Stage2SealField = 'sealedStage2SlotKeys',
 ): boolean {
   if (!sessionKey || !slotKey) return false;
-  const rec = sessions.get(sessionKey);
-  return Boolean(rec?.sealedStage2SlotKeys?.includes(slotKey));
+  return sessions.get(sessionKey)?.[field]?.has(slotKey) ?? false;
 }
 
 export function removeStage2SealKeys(
@@ -863,14 +866,11 @@ export function removeStage2SealKeys(
   slotKeys: readonly string[],
 ): void {
   if (!sessionKey || slotKeys.length === 0) return;
-  const rec = sessions.get(sessionKey);
-  if (!rec?.sealedStage2SlotKeys || rec.sealedStage2SlotKeys.length === 0) return;
-  const drop = new Set(slotKeys);
-  const next = rec.sealedStage2SlotKeys.filter((k) => !drop.has(k));
-  if (next.length !== rec.sealedStage2SlotKeys.length) {
-    rec.sealedStage2SlotKeys = next;
-    scheduleSave();
-  }
+  const keys = sessions.get(sessionKey)?.sealedStage2SlotKeys;
+  if (!keys?.size) return;
+  const before = keys.size;
+  for (const key of slotKeys) keys.delete(key);
+  if (keys.size < before) scheduleSave();
 }
 
 export function recordFoldedEpisodeId(
@@ -1384,10 +1384,20 @@ export function responseLeftNoCache(status: number, errorBody?: string): boolean
   return false;
 }
 
-import type { PrefixFingerprint } from './prefix-attribution.js';
+import type { PrefixFingerprint, PrefixWire } from './prefix-attribution.js';
 import { resetGlobalPrefixTape } from './prefix-tape.js';
 
-/** Test seam: drop all session state and any pending save. The store stays attached. */
+export function priorResponsesInput(
+  sessionKey: string,
+  threadKey = sessionKey,
+): PrefixFingerprint | 'unverified' | undefined {
+  const rec = sessions.get(sessionKey);
+  const prior = rec?.prefixLedger?.get(threadKey);
+  if (prior) return prior.wire === 'openai_responses' ? prior.inbound : undefined;
+  // Older daemons recorded payload rewrites but never touched exec headers.
+  if (rec?.sealedStage2SlotKeys?.size && !rec.sealedExecHeaders?.size) return 'unverified';
+}
+
 /**
  * Store `next` as the latest request for (`sessionKey`, `threadKey`) and return
  * the entry it replaces. `next === undefined` forgets the thread, so a request
@@ -1416,6 +1426,7 @@ export function exchangePrefixLedgerEntry(
   return prev;
 }
 
+/** Test seam: drop all session state and any pending save. The store stays attached. */
 export function resetSessionState(): void {
   sessions.clear();
   if (saveTimer) {
@@ -1440,16 +1451,19 @@ export function peekSessionState(
   opticalHistoryPolicy?: OpticalHistoryPolicy;
   sealedEpochKeys?: string[];
   sealedStage2SlotKeys?: string[];
+  sealedExecHeaders?: string[];
   pinnedSkills?: string[];
   pinnedSkillCatalogHash?: string;
 } | undefined {
   const rec = sessions.get(sessionKey);
   if (!rec) return undefined;
+  const { sealedStage2SlotKeys, sealedExecHeaders, ...snapshot } = rec;
   return {
-    ...rec,
+    ...snapshot,
     justRepacked: (rec.repackInFlightCount ?? 0) > 0,
     ...(rec.sealedEpochKeys ? { sealedEpochKeys: [...rec.sealedEpochKeys] } : {}),
-    ...(rec.sealedStage2SlotKeys ? { sealedStage2SlotKeys: [...rec.sealedStage2SlotKeys] } : {}),
+    ...(sealedStage2SlotKeys ? { sealedStage2SlotKeys: [...sealedStage2SlotKeys] } : {}),
+    ...(sealedExecHeaders ? { sealedExecHeaders: [...sealedExecHeaders] } : {}),
     ...(rec.pinnedSkills ? { pinnedSkills: [...rec.pinnedSkills] } : {}),
   };
 }

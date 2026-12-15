@@ -52,6 +52,15 @@ describe('renderSessionSummaryFragment hero', () => {
     expect(b).toContain('50%');
   });
 
+  it('distinguishes active traffic with no changes from a fresh or paused daemon', () => {
+    const current = payload({ compressed_requests: 0, requests: 4, compression_enabled: true });
+    const running = renderSessionSummaryFragment(current);
+    expect(running).toContain('4 requests');
+    expect(running).toContain('No savings yet');
+    expect(running).not.toContain('Warming up');
+    expect(renderSessionSummaryFragment({ ...current, compression_enabled: false })).toContain('Compression paused');
+  });
+
   it('renders the warming-up state with no measured requests', () => {
     const html = renderSessionSummaryFragment(payload({ compressed_requests: 0 }));
     expect(html).toContain('Warming up');

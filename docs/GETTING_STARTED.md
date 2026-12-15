@@ -242,11 +242,39 @@ fiche turn-report --color
 fiche stats
 ```
 
+### Reading an Astra turn
+
+Run `fiche turn-report --json --no-update-cursor` or read `GET /api/last-turn.json`.
+Both show the most recent request across the proxy. If several agents share it,
+check `lastTurn.model` and `lastTurn.ts`. Daily totals include repeated sends of the
+same compressed history.
+
+The CLI uses Kosha for turns recorded with `price_source: "kosha"`. Older turns
+without a recorded source use legacy pricing. Set `FICHE_PRICES=kosha` or
+`FICHE_PRICES=legacy` to choose a price table explicitly for the report.
+
+- `savedTokens` estimates the raw input removed. The CLI shows a reduction with
+  a minus sign. The JSON value is positive for a reduction.
+- `weightedSavedTokens` estimates the equivalent number of full-price input
+  tokens when usage and rates are available. For example, removing 5 tokens at
+  a cached rate of 5% is worth 0.25 full-price tokens. `savedUsd` is an estimate.
+  The CLI and the bar’s Latest Session show a weighted total only if every turn
+  in that session has usage and known rates.
+- A zero can be correct. `hygieneOutcome` distinguishes unchanged text
+  (`no_change`), a disabled text engine (`off`), ineligible input
+  (`not_eligible`) and a control request (`holdout`).
+
+For matching Codex `exec` results, `codex_exec` shortens the timing header and
+`search_hits` groups consecutive `rg` or `grep` matches under a file path.
+Each line number and the text after it stay intact. The proxy uses its previous
+request to identify newly appended results and replays earlier changes to keep
+the cached prefix stable.
+
 Common issues:
 
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
-| **`unsupported_model` / 0% savings** | Model is not in `FICHE_MODELS` (default `claude-fable-5,gemini`) and `FICHE_TEXT_HYGIENE` is not `on` | Add the model base to `FICHE_MODELS` / `~/.config/fiche/config.json`, or set `FICHE_TEXT_HYGIENE=on` |
+| **`unsupported_model`** | Model is not in `FICHE_MODELS` (default `claude-fable-5,gemini`) and `FICHE_TEXT_HYGIENE` is not `on` | Add the model base to `FICHE_MODELS` / `~/.config/fiche/config.json`, or set `FICHE_TEXT_HYGIENE=on` |
 | **Text compressed instead of PNG images** | Model is classified `readerTier === 'text'` (Astra, Opus 5.5, Grok, DeepSeek, Kimi, GLM, Carbon/Hydrogen/Neon) | Intentional — these models save more USD and avoid OCR regressions in text mode (`FICHE_FORCE_IMAGES=1` overrides if testing) |
 | **HTTP `403` or `421` from proxy** | Non-loopback Origin or unknown `Host` header blocked by `request-guard.ts` | Keep traffic on `127.0.0.1`, or add trusted hosts via `FICHE_ALLOWED_HOSTS` |
 | **Need byte-identical passthrough for one call** | Debugging a prompt or upstream issue | Send header `x-fiche-bypass: 1` or toggle Pause in `FicheBar` / `:47821` dashboard |

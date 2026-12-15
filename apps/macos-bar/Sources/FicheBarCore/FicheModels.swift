@@ -422,13 +422,9 @@ public struct ModelStats: Decodable, Sendable, Equatable {
         self.actualInputWeighted = actual
         self.savedInputTokens = saved
         self.rawSavedTokens = c.firstDouble("raw_saved_tokens", "rawSavedTokens") ?? 0
-        if let pct = c.firstDouble("saved_pct", "savedPct", "saved_pct_input_only") {
-            self.savedPct = pct
-        } else if baseline > 0 {
-            self.savedPct = (saved / baseline) * 100.0
-        } else {
-            self.savedPct = 0
-        }
+        // Older daemons round the percentage to a tenth even for nonzero savings.
+        let pct = c.firstDouble("saved_pct", "savedPct", "saved_pct_input_only") ?? 0
+        self.savedPct = pct == 0 && baseline > 0 ? (saved / baseline) * 100 : pct
         self.savedUsd = c.firstDouble("saved_usd", "savedUsd") ?? 0
         self.priced = c.firstBool("priced")
         self.usdPricedRequests = c.firstInt("usd_priced_requests", "usdPricedRequests")
@@ -561,15 +557,50 @@ public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
     public let rawInputTokens: Double?
     public let inputTokens: Double?
     public let savedTokens: Double
+    public let weightedSavedTokens: Double?
     public let savedPct: Double?
     public let savedUsd: Double
     public let stages: [String]
+    public let hygieneOutcome: String?
     public let compressed: Bool
     public let cacheReadTokens: Double?
     public let cacheHitPct: Double?
     public let cliffAvoidedAt: Double?
     public let cliffSavedUsd: Double?
     public let sessionId: String?
+
+    public var stageSummary: String {
+        if !stages.isEmpty { return stages.prefix(4).map(Fmt.stageLabel).joined(separator: ", ") }
+        if compressed { return "compressed" }
+        switch hygieneOutcome {
+        case "no_change": return "text unchanged"
+        case "off": return "text off"
+        case "not_eligible": return "text skipped"
+        case "holdout": return "holdout"
+        default: return "passthrough"
+        }
+    }
+
+    public var savingsSummary: String {
+        var lines = ["Latest proxy request across all sessions."]
+        if savedTokens == 0 {
+            lines.append("Raw input unchanged.")
+        } else {
+            let unit = abs(savedTokens) == 1 ? "token" : "tokens"
+            lines.append("\(Fmt.tokens(abs(savedTokens))) raw input \(unit) \(savedTokens > 0 ? "removed" : "added").")
+        }
+        if let weighted = weightedSavedTokens, weighted != 0 {
+            let magnitude = abs(weighted)
+            let count = Fmt.tokens(magnitude)
+            let unit = magnitude == 1 ? "token" : "tokens"
+            lines.append("Estimate of \(count) cache-weighted \(unit) \(weighted > 0 ? "saved" : "added").")
+        }
+        if let cacheHitPct {
+            lines.append("\(Fmt.pct(cacheHitPct)) of input served from cache.")
+        }
+        if !stages.isEmpty { lines.append("Stages \(stageSummary)") }
+        return lines.joined(separator: "\n")
+    }
 
     public var effectiveSavedPct: Double? {
         if let savedPct { return savedPct }
@@ -590,9 +621,11 @@ public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
         self.rawInputTokens = c.firstDouble("rawInputTokens", "raw_input_tokens")
         self.inputTokens = c.firstDouble("inputTokens", "input_tokens")
         self.savedTokens = c.firstDouble("savedTokens", "saved_tokens") ?? 0
+        self.weightedSavedTokens = c.firstDouble("weightedSavedTokens", "weighted_saved_tokens")
         self.savedPct = c.firstDouble("savedPct", "saved_pct")
         self.savedUsd = c.firstDouble("savedUsd", "saved_usd") ?? 0
         self.stages = c.firstStringArray("stages") ?? []
+        self.hygieneOutcome = c.firstString("hygieneOutcome", "hygiene_outcome")
         let hasStagesOrSaved = !self.stages.isEmpty || self.savedTokens > 0
         self.compressed = c.firstBool("compressed") ?? hasStagesOrSaved
         self.cacheReadTokens = c.firstDouble("cacheReadTokens", "cache_read_tokens", "cachedTokens", "cached_tokens")
@@ -608,6 +641,7 @@ public struct SessionRollup: Decodable, Sendable, Equatable {
     public let turns: Int
     public let compressedTurns: Int
     public let savedTokens: Double
+    public let weightedSavedTokens: Double?
     public let savedPct: Double?
     public let savedUsd: Double
     public let cliffSavedUsd: Double
@@ -619,6 +653,7 @@ public struct SessionRollup: Decodable, Sendable, Equatable {
         self.turns = c.firstInt("turns") ?? 0
         self.compressedTurns = c.firstInt("compressedTurns", "compressed_turns") ?? 0
         self.savedTokens = c.firstDouble("savedTokens", "saved_tokens") ?? 0
+        self.weightedSavedTokens = c.firstDouble("weightedSavedTokens", "weighted_saved_tokens")
         self.savedPct = c.firstDouble("savedPct", "saved_pct")
         self.savedUsd = c.firstDouble("savedUsd", "saved_usd") ?? 0
         self.cliffSavedUsd = c.firstDouble("cliffSavedUsd", "cliff_saved_usd") ?? 0
@@ -1209,8 +1244,13 @@ public enum Fmt {
     public static func tokens(_ raw: Double) -> String {
         guard raw.isFinite else { return "0" }
         let absVal = abs(raw)
-        if absVal < 0.5 { return "0" }
+        if absVal == 0 { return "0" }
         let sign = raw < 0 ? "-" : ""
+        if absVal < 0.01 { return "\(sign)<0.01" }
+        if absVal < 100 && absVal != absVal.rounded() {
+            let hundredths = (raw * 100).rounded() / 100
+            if hundredths != hundredths.rounded() { return String(hundredths) }
+        }
         if absVal >= 1_000_000 {
             let val = absVal / 1_000_000
             return "\(sign)\(val >= 10 ? String(format: "%.1f", val) : String(format: "%.2f", val))M"
@@ -1228,7 +1268,7 @@ public enum Fmt {
 
     /// Formats a token saving delta where >0 is reduction (`-1.2K`) and <0 is overhead (`+1.2K`).
     public static func signedTokenDelta(_ raw: Double) -> String {
-        guard raw.isFinite, abs(raw) >= 0.5 else { return "0" }
+        guard raw.isFinite, raw != 0 else { return "0" }
         let mag = tokens(abs(raw))
         return raw > 0 ? "-\(mag)" : "+\(mag)"
     }
@@ -1242,15 +1282,17 @@ public enum Fmt {
 
     /// Unambiguous token delta (`"1.2K saved"` when >0, `"+1.2K cost"` when <0).
     public static func savingsTokens(_ saved: Double) -> String {
-        guard saved.isFinite, abs(saved) >= 0.5 else { return "0" }
+        guard saved.isFinite, saved != 0 else { return "0" }
         let mag = tokens(abs(saved))
         return saved > 0 ? "\(mag) saved" : "+\(mag) cost"
     }
 
     /// Unambiguous percentage delta (`"45% saved"` when >0, `"+12% cost"` when <0).
     public static func savingsPct(_ savedPct: Double) -> String {
-        guard savedPct.isFinite, abs(savedPct) >= 0.5 else { return "0%" }
-        let mag = pct(abs(savedPct))
+        guard savedPct.isFinite, savedPct != 0 else { return "0%" }
+        let value = abs(savedPct)
+        if value < 0.1 { return savedPct < 0 ? "<0.1% overhead" : "<0.1% saved" }
+        let mag = pct(value)
         return savedPct > 0 ? "\(mag) saved" : "+\(mag) cost"
     }
 
@@ -1265,19 +1307,17 @@ public enum Fmt {
         guard raw.isFinite else { return "$0.00" }
         let absVal = abs(raw)
         if absVal == 0 { return "$0.00" }
-        if absVal < 0.001 {
-            return raw < 0 ? "-<$0.001" : "<$0.001"
-        }
+        if absVal < 0.000001 { return raw < 0 ? "-<$0.000001" : "<$0.000001" }
         let prefix = raw < 0 ? "-$" : "$"
+        if absVal < 0.001 { return "\(prefix)\(String(format: "%.6f", absVal))" }
         if absVal < 0.01 { return "\(prefix)\(String(format: "%.3f", absVal))" }
         if absVal < 100 { return "\(prefix)\(String(format: "%.2f", absVal))" }
         return "\(prefix)\(String(format: "%.1f", absVal))"
     }
 
     public static func pct(_ raw: Double) -> String {
-        if raw.isNaN || !raw.isFinite { return "0%" }
-        let rounded = Int(raw.rounded())
-        return "\(rounded)%"
+        guard raw.isFinite else { return "0%" }
+        return String(format: raw == raw.rounded() ? "%.0f%%" : "%.1f%%", raw)
     }
 
     public static func uptime(_ seconds: Double?) -> String {
@@ -1330,6 +1370,9 @@ public enum Fmt {
         case "markov_fold": return "MARKOV"
         case "skill_linker": return "SKILLS"
         case "density_prune": return "PRUNE"
+        case "codex_exec": return "EXEC"
+        case "search_hits": return "SEARCH"
+        case "immutable_prefix": return "STABLE"
         default: return stage.uppercased()
         }
     }

@@ -2,6 +2,72 @@ import XCTest
 @testable import FicheBarCore
 
 final class FicheBarCoreTests: XCTestCase {
+    func testLatestTurnSeparatesRawAndCacheWeightedSavings() throws {
+        func decode(_ json: String) throws -> LastTurnSnapshot {
+            try JSONDecoder().decode(LastTurnSnapshot.self, from: Data(json.utf8))
+        }
+
+        let turn = try decode(#"{"savedTokens":5,"weightedSavedTokens":0.25,"cacheHitPct":94}"#)
+        XCTAssertTrue(turn.savingsSummary.contains("5 raw input tokens removed"))
+        XCTAssertTrue(turn.savingsSummary.contains("0.25 cache-weighted tokens saved"))
+        XCTAssertTrue(turn.savingsSummary.contains("94%"))
+        let overhead = try decode(#"{"saved_tokens":-12,"weighted_saved_tokens":-0.005}"#)
+        XCTAssertTrue(overhead.savingsSummary.contains("12 raw input tokens added"))
+        XCTAssertTrue(overhead.savingsSummary.contains("<0.01 cache-weighted tokens added"))
+        let legacy = try decode(#"{"savedTokens":0}"#)
+        XCTAssertNil(legacy.weightedSavedTokens)
+        XCTAssertTrue(legacy.savingsSummary.contains("unchanged"))
+        XCTAssertFalse(legacy.savingsSummary.contains("cache-weighted"))
+        XCTAssertEqual(legacy.stageSummary, "passthrough")
+        XCTAssertEqual(try decode(#"{"hygieneOutcome":"no_change"}"#).stageSummary, "text unchanged")
+        XCTAssertEqual(try decode(#"{"hygieneOutcome":"off"}"#).stageSummary, "text off")
+        XCTAssertEqual(try decode(#"{"hygieneOutcome":"not_eligible"}"#).stageSummary, "text skipped")
+        XCTAssertEqual(try decode(#"{"hygieneOutcome":"holdout"}"#).stageSummary, "holdout")
+        XCTAssertEqual(try decode(#"{"stages":["codex_exec","search_hits"]}"#).stageSummary, "EXEC, SEARCH")
+        XCTAssertEqual(Fmt.stageLabel("codex_exec"), "EXEC")
+        XCTAssertEqual(Fmt.stageLabel("search_hits"), "SEARCH")
+        XCTAssertEqual(Fmt.stageLabel("immutable_prefix"), "STABLE")
+    }
+
+    func testSessionSavingsDistinguishesZeroFromMissingUsage() throws {
+        func session(_ json: String) throws -> SessionRollup {
+            let response = try JSONDecoder().decode(LastTurnResponse.self, from: Data(json.utf8))
+            return try XCTUnwrap(response.session)
+        }
+
+        let fresh = try session(#"{"session":{"turns":2,"savedTokens":141,"weightedSavedTokens":7.05}}"#)
+        XCTAssertEqual(fresh.savedTokens, 141)
+        XCTAssertEqual(fresh.weightedSavedTokens, 7.05)
+        XCTAssertEqual(try session(#"{"session":{"weightedSavedTokens":0}}"#).weightedSavedTokens, 0)
+        XCTAssertNil(try session(#"{"session":{"savedTokens":12}}"#).weightedSavedTokens)
+    }
+
+    func testFractionalWeightedTokenDeltasKeepTheirSign() throws {
+        XCTAssertEqual(Fmt.tokens(0.25), "0.25")
+        XCTAssertEqual(Fmt.tokens(32.9), "32.9")
+        XCTAssertEqual(Fmt.tokens(99.95), "99.95")
+        XCTAssertEqual(Fmt.tokens(32.999), "33")
+        XCTAssertEqual(Fmt.usd(0.000263), "$0.000263")
+        XCTAssertEqual(Fmt.usd(-0.000002), "-$0.000002")
+        XCTAssertEqual(Fmt.usd(0.0000001), "<$0.000001")
+        XCTAssertEqual(Fmt.signedTokenDelta(0.25), "-0.25")
+        XCTAssertEqual(Fmt.signedTokenDelta(-0.25), "+0.25")
+        XCTAssertEqual(Fmt.savingsTokens(-0.05), "+0.05 cost")
+        XCTAssertEqual(Fmt.tokens(0), "0")
+        XCTAssertEqual(Fmt.pct(99.5), "99.5%")
+        XCTAssertEqual(Fmt.pct(100), "100%")
+        XCTAssertEqual(Fmt.savingsPct(0), "0%")
+        XCTAssertEqual(Fmt.savingsPct(0.012), "<0.1% saved")
+        XCTAssertEqual(Fmt.savingsPct(-0.012), "<0.1% overhead")
+        XCTAssertEqual(Fmt.savingsPct(0.7), "0.7% saved")
+
+        let stats = try JSONDecoder().decode(ModelStats.self, from: Data("""
+        {"baseline_input_weighted":5000.25,"saved_tokens":0.25,"saved_pct":0,"saved_usd":0.000002}
+        """.utf8))
+        XCTAssertEqual(Fmt.savingsPct(stats.savedPct), "<0.1% saved")
+        XCTAssertFalse(stats.isUnpriced)
+    }
+
     func testHealthResponseDecodesSnakeAndCamelKeysIncludingActiveRequests() throws {
         let json = """
         {

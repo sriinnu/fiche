@@ -35,8 +35,8 @@
  * Workers-safe: no Node imports, no Node globals.
  */
 
-import { exchangePrefixLedgerEntry } from './session-state.js';
-import { tapeHash64Words } from './prefix-tape.js';
+import { exchangePrefixLedgerEntry, priorResponsesInput } from './session-state.js';
+import { tapeHash64Hex, tapeHash64Words } from './prefix-tape.js';
 
 export type PrefixWire = 'anthropic' | 'openai_chat' | 'openai_responses' | 'google';
 export type PrefixAttribution = 'none' | 'fiche' | 'client' | 'mixed' | 'unknown';
@@ -84,6 +84,8 @@ export interface PrefixFingerprint {
   readonly storedUnits: number;
   /** Units the body really has (may exceed `storedUnits`). */
   readonly totalUnits: number;
+  /** A single digest can prove a long Responses append without locating a change. */
+  readonly tailHash?: string;
 }
 
 export type FingerprintResult =
@@ -164,6 +166,10 @@ export function fingerprintRequestBody(body: Uint8Array, wire: PrefixWire): Fing
   } catch {
     return { ok: false, reason: 'unparseable' };
   }
+  return fingerprintParsedRequest(parsed, wire);
+}
+
+function fingerprintParsedRequest(parsed: unknown, wire: PrefixWire): FingerprintResult {
   const obj = asRecord(parsed);
   if (!obj) return { ok: false, reason: 'unparseable' };
   const sections = sectionsFor(obj, wire);
@@ -176,10 +182,42 @@ export function fingerprintRequestBody(body: Uint8Array, wire: PrefixWire): Fing
   for (let i = 0; i < storedMessages; i++) {
     tapeHash64Words(unitText(sections.messages[i]), words, (HEADER_UNITS + i) * 2);
   }
+  let tailHash: string | undefined;
+  if (wire === 'openai_responses') {
+    for (let i = storedMessages; i < sections.messages.length; i++) {
+      tailHash = tapeHash64Hex((tailHash ?? '') + unitText(sections.messages[i]));
+    }
+  }
   return {
     ok: true,
-    fingerprint: { words, storedUnits, totalUnits: HEADER_UNITS + sections.messages.length },
+    fingerprint: { words, storedUnits, totalUnits: HEADER_UNITS + sections.messages.length, tailHash },
   };
+}
+
+/** Only open a larger suffix on a verified append. Protect shared history on a rewind. */
+export function forwardedResponsesCount(
+  req: { input?: unknown },
+  sessionKey: string,
+  threadKey?: string,
+): number | undefined {
+  if (!Array.isArray(req.input)) return;
+  const prev = priorResponsesInput(sessionKey, threadKey);
+  if (prev === 'unverified') return req.input.length;
+  if (!prev) return;
+  const count = prev.totalUnits - HEADER_UNITS;
+  if (count < 1) return;
+  // Hash exactly the previously sent range, excluding any new suffix.
+  const prefix = prev.tailHash ? { ...req, input: req.input.slice(0, count) } : req;
+  const current = fingerprintParsedRequest(prefix, 'openai_responses');
+  if (!current.ok) return;
+  const diff = firstDivergentUnit(prev, current.fingerprint);
+  if (diff === -1) return Math.min(count, req.input.length);
+  if (diff === 'beyond_cap') {
+    return count < req.input.length && prev.tailHash && prev.tailHash === current.fingerprint.tailHash
+      ? count : req.input.length;
+  }
+  // The default two-item window must not rewrite a shared penultimate item.
+  if (diff === current.fingerprint.totalUnits - 1) return req.input.length - 1;
 }
 
 /**
@@ -265,7 +303,7 @@ export function recordOutboundPrefixChange(args: RecordOutboundPrefixArgs): Pref
     const reason = !outFp.ok ? outFp.reason : (inFp as { reason: 'unparseable' | 'server_thread' }).reason;
     return { attribution: 'unknown', reason };
   }
-  const cur = { inbound: inFp.fingerprint, outbound: outFp.fingerprint };
+  const cur = { wire, inbound: inFp.fingerprint, outbound: outFp.fingerprint };
   const prev = exchangePrefixLedgerEntry(sessionKey, threadKey, cur);
   return attributePrefixChange(prev, cur);
 }

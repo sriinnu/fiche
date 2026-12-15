@@ -70,7 +70,99 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
       cached_tokens: cached,
     });
     expect(turn.savedTokens).toBe(1_000);
+    expect(turn.weightedSavedTokens).toBe(cached ? 50 : 1_000);
     expect(turn.savedUsd).toBeCloseTo(usd, 6);
+  });
+
+  it('uses the recorded Kosha rate for offline turns without changing explicit pricing', () => {
+    delete process.env.FICHE_PRICES;
+    delete process.env.INKLING_PRICES;
+    const row: TrackEvent = {
+      ts: '2026-12-14T12:00:00.000Z',
+      method: 'POST',
+      path: '/v1/responses',
+      model: 'gpt-6.3-astra',
+      accounting_provider: 'openai',
+      status: 200,
+      duration_ms: 420,
+      compressed: false,
+      text_hygiene_saved_tokens: 55,
+      input_tokens: 108_679,
+      cached_tokens: 108_160,
+      price_source: 'kosha',
+    };
+    const kosha = { savedTokens: 55, weightedSavedTokens: 2.75, savedUsd: 0.000022 };
+    const legacy = { savedTokens: 55, weightedSavedTokens: 5.5, savedUsd: 0.000055 };
+    const events = path.join(makeTmpDir(), 'events.jsonl');
+    fs.writeFileSync(events, JSON.stringify(row) + '\n');
+    const result = runTurnReportCli(['--format', 'json', '--no-update-cursor'], events);
+    expect(JSON.parse(result.out).lastTurn).toMatchObject(kosha);
+    expect(computeTurnSnapshot({ ...row, price_source: undefined })).toMatchObject(legacy);
+    expect(computeTurnSnapshot({ ...row, price_source: 'legacy' })).toMatchObject(legacy);
+    process.env.INKLING_PRICES = 'legacy';
+    expect(computeTurnSnapshot(row)).toMatchObject(legacy);
+    process.env.FICHE_PRICES = 'kosha';
+    expect(computeTurnSnapshot(row)).toMatchObject(kosha);
+  });
+
+  it('distinguishes a small raw saving from its cache-weighted value in the CLI', () => {
+    process.env.FICHE_PRICES = 'kosha';
+    const row: TrackEvent = {
+      ts: '2026-12-12T12:00:00.000Z',
+      method: 'POST',
+      path: '/v1/responses',
+      model: 'gpt-6.3-astra',
+      accounting_provider: 'openai',
+      status: 200,
+      duration_ms: 420,
+      compressed: false,
+      text_hygiene_saved_tokens: 5,
+      input_tokens: 20_000,
+      cached_tokens: 18_800,
+    };
+    const events = path.join(makeTmpDir(), 'events.jsonl');
+    fs.writeFileSync(events, JSON.stringify(row) + '\n');
+    const report = readTurnReport(events);
+    expect(report.lastTurn).toMatchObject({
+      savedTokens: 5, weightedSavedTokens: 0.25, savedUsd: 0.000002,
+    });
+
+    fs.writeFileSync(events, [1, 2, 3].map((n) => JSON.stringify({
+      ...row, ts: `2026-12-12T12:00:0${n}.000Z`, first_user_sha8: '01fab345', text_hygiene_saved_tokens: 47,
+    })).join('\n') + '\n');
+    const small = readTurnReport(events);
+    expect(small.lastTurn?.savedUsd).toBe(0.000019);
+    expect(small.session).toMatchObject({ savedTokens: 141, weightedSavedTokens: 7.05, savedUsd: 0.000056 });
+    expect(formatCliLine(small)).toContain('sess -141 raw tok / -7.05 cache-weighted (-$0.000056)');
+
+    fs.appendFileSync(events, JSON.stringify({
+      ...row, ts: '2026-12-12T12:00:04.000Z', first_user_sha8: '01fab345', model: 'unknown-uncosted-model',
+    }) + '\n');
+    const partial = readTurnReport(events);
+    expect(partial.session.savedTokens).toBe(146);
+    expect(partial.session).not.toHaveProperty('weightedSavedTokens');
+    expect(formatCliLine(report)).toContain('-5 raw tok / -0.25 cache-weighted (-$0.000002) | 94% cache');
+    expect(formatClaudeStatusLine(report)).toContain('-5 tok (-$0.000002) | 94% cache');
+    const warm = { ...report, lastTurn: computeTurnSnapshot({ ...row, input_tokens: 102_133, cached_tokens: 101_622 }) };
+    expect(formatCliLine(warm)).toContain('99.5% cache');
+    expect(formatClaudeStatusLine(warm)).toContain('99.5% cache');
+    for (const [outcome, label] of [
+      ['no_change', 'text unchanged'], ['off', 'text off'],
+      ['not_eligible', 'text skipped'], ['holdout', 'holdout'],
+    ] as const) {
+      const lastTurn = computeTurnSnapshot({ ...row, text_hygiene_saved_tokens: 0, hygiene_outcome: outcome });
+      expect(lastTurn.hygieneOutcome).toBe(outcome);
+      const line = formatCliLine({ ...report, lastTurn });
+      expect(line).toContain(' 0 raw tok / 0 cache-weighted');
+      expect(line).toContain('[' + label + ']');
+    }
+    const overhead = computeTurnSnapshot({ ...row, baseline_tokens: 19_995, baseline_probe_status: 'ok', compressed: true });
+    expect(formatCliLine({ ...report, lastTurn: overhead })).toContain('+5 raw tok / +0.25 cache-weighted (+$0.000002)');
+    for (const missing of [{ ...row, input_tokens: 0 }, { ...row, model: 'unknown-uncosted-model' }]) {
+      const lastTurn = computeTurnSnapshot(missing);
+      expect(lastTurn.weightedSavedTokens).toBeUndefined();
+      expect(formatCliLine({ ...report, lastTurn })).not.toContain('cache-weighted');
+    }
   });
 
   it('computes turn & session rollups across text-only (gpt-6-astra / gemini-4-neon) and imaged models and deduplicates via cursor', () => {

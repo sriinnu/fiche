@@ -13,11 +13,14 @@ import * as os from 'node:os';
 import { DashboardState, dashboardPath, dashboardHostLabel } from '../src/dashboard.js';
 import { getAllowedModelBases, isInklingSupportedModel, setAllowedModelBases } from '../src/core/applicability.js';
 import type { SessionsPaths } from '../src/sessions.js';
-import type { TrackEvent } from '../src/core/tracker.js';
+import { toTrackEvent, type TrackEvent } from '../src/core/tracker.js';
+import { computeTurnSnapshot } from '../src/turn-report.js';
 import type { StatsPayload, RecentPayload } from '../src/dashboard/types.js';
 import {
+  renderAnalyticsFragment,
   renderHeaderFragment,
   renderPage,
+  renderSessionSummaryFragment,
   renderStatsTableFragment,
 } from '../src/dashboard/fragments.js';
 
@@ -437,7 +440,7 @@ describe('dashboard page help UI', () => {
     expect(html).toContain('$0.1607');
     expect(html).toContain('vs $0.4854 without fiche');
     expect(html).not.toContain('vs $0.0722 without fiche');
-    expect(html).toContain('same paid imaged requests');
+    expect(html).toContain('same priced requests');
   });
 });
 
@@ -471,6 +474,110 @@ describe('GPT savings split', () => {
       firstUserSha8: 'gptsess1',
     },
   };
+
+  it('keeps a sub-token cache-weighted Astra saving visible across dashboard views', async () => {
+    vi.stubEnv('FICHE_PRICES', 'kosha');
+    try {
+      const model = 'gpt-6.3-astra';
+      setAllowedModelBases([model]);
+      dash.update({
+        ...gptUpdate,
+        path: '/backend-api/codex/responses',
+        accountingProvider: 'openai',
+        model,
+        usage: { input_tokens: 20_000, output_tokens: 10, cached_tokens: 18_800 },
+        info: { compressed: true, textHygieneSavedTokens: 5, firstUserSha8: 'astrasm1' },
+      } as never);
+      const stats = (await dash.serveStats().json()) as StatsPayload;
+      expect(stats).toMatchObject({ raw_saved_tokens: 5, saved_input_tokens: 0.25, saved_usd: 0.000002 });
+      expect(stats.baseline_input_weighted - stats.actual_input_weighted).toBe(0.25);
+      expect(stats.saved_pct_input_only).toBeGreaterThan(0);
+      expect(stats.saved_pct_of_all_spend).toBeGreaterThan(0);
+      expect(stats.all_baseline_equivalent_weighted - stats.all_actual_input_weighted).toBe(0.25);
+      expect(stats.baseline_token_equivalent - stats.actual_token_equivalent).toBe(0.25);
+      for (const bucket of [stats.today, stats.by_model?.[model], stats.by_model_today?.[model]]) {
+        expect(bucket).toMatchObject({ raw_saved_tokens: 5, saved_tokens: 0.25, saved_usd: 0.000002 });
+        expect(bucket?.saved_pct).toBeGreaterThan(0);
+      }
+      const analytics = renderAnalyticsFragment(stats);
+      expect(analytics).toContain('5 raw · $0.000002');
+      expect(analytics).toContain('0.25 <span class="akpi-unit">weighted');
+      const header = renderHeaderFragment(stats, 47821);
+      expect(header).toContain('$0.000002');
+      expect(header).toContain('5 raw tokens removed');
+      expect(header).toContain('cache-weighted');
+      expect(header).not.toContain('paid imaged requests');
+      const summary = renderSessionSummaryFragment(stats);
+      expect(summary).toContain('Today 0.25 weighted ($0.000002)');
+      expect(summary).not.toContain('>0%</span> fewer tokens');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ['text_hygiene', 'changed', 5, 0, 5, 0.25],
+    [undefined, undefined, 5, 0, 5, 0.25],
+    ['mmu_hydrate', 'hydrated_only', 0, 5, -5, -5],
+    ['holdout_passthrough', 'holdout', 5, 0, 0, 0],
+    ['serialized_request_limit', 'changed', 5, 0, 0, 0],
+    ['hygiene_no_change', 'no_change', 5, 0, 0, 0],
+  ] as const)('counts only delivered Astra text changes for %s in live, replay and CLI totals',
+    async (reason, hygieneOutcome, textHygieneSavedTokens, hydrationTokens, raw, weighted) => {
+      vi.stubEnv('FICHE_PRICES', 'kosha');
+      try {
+        const model = 'gpt-6.3-astra';
+        setAllowedModelBases([model]);
+        const event = {
+          ...gptUpdate, model, path: '/backend-api/codex/responses', accountingProvider: 'openai',
+          info: { compressed: false, reason, hygieneOutcome, textHygieneSavedTokens, hydrationTokens },
+        } as Parameters<typeof toTrackEvent>[0];
+        const tracked = toTrackEvent(event);
+        dash.update(event);
+        writeEvents(tmp, [tracked]);
+        const restored = new DashboardState(tmp, async () => new Map());
+        await restored.replay(tmp.eventsFile);
+        const usd = weighted * 8 / 1e6;
+        expect(computeTurnSnapshot(tracked)).toMatchObject({
+          savedTokens: raw, weightedSavedTokens: weighted, savedUsd: usd,
+        });
+        for (const state of [dash, restored]) {
+          const stats = await state.serveStats().json() as StatsPayload;
+          expect(stats).toMatchObject({ raw_saved_tokens: raw, saved_input_tokens: weighted, saved_usd: usd });
+          expect(stats.text_compressed_requests).toBe(raw > 0 ? 1 : 0);
+          expect(stats.by_model?.[model]).toMatchObject({ raw_saved_tokens: raw, saved_tokens: weighted });
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('rounds weekly Astra savings after summing daily usage', async () => {
+    const model = 'gpt-6.3-astra';
+    setAllowedModelBases([model]);
+    vi.stubEnv('FICHE_PRICES', 'kosha');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const now = new Date();
+      for (let ago = 2; ago >= 0; ago--) {
+        vi.setSystemTime(new Date(now.getFullYear(), now.getMonth(), now.getDate() - ago, 12));
+        dash.update({
+          ...gptUpdate, model, accountingProvider: 'openai',
+          usage: { input_tokens: 20_000, cached_tokens: 19_800, output_tokens: 10 },
+          info: { compressed: true, textHygieneSavedTokens: 47, firstUserSha8: 'astrasm1' },
+        } as never);
+      }
+      const stats = (await dash.serveStats().json()) as StatsPayload;
+      expect(stats.by_model_today?.[model]?.saved_usd).toBe(0.000019);
+      const total = { raw_saved_tokens: 141, saved_tokens: 7.05, saved_usd: 0.000056 };
+      expect(stats.by_model?.[model]).toMatchObject(total);
+      expect(stats.by_model_7d?.[model]).toMatchObject(total);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('credits GPT savings on a compressed Responses request (live update + stats)', async () => {
     dash.update(structuredClone(gptUpdate) as never);

@@ -22,6 +22,7 @@ import {
 import { readBrandEnv } from './core/env.js';
 import {
   computeOpenAIActualInputEff,
+  countsOpenAITextDelta,
   computeOpenAISessionBaselineInputEff,
   deriveOpenAIBaselineWarmth,
   OPENAI_CACHE_TTL_SEC,
@@ -41,9 +42,12 @@ export interface TurnSavingsSnapshot {
   readonly status: number;
   readonly basis: 'measured' | 'estimated';
   readonly savedTokens: number;
+  /** Estimated uncached input token equivalent, before any separate context-cliff credit. */
+  readonly weightedSavedTokens?: number;
   readonly savedUsd: number;
   readonly cacheHitPct: number | null;
   readonly stages: readonly string[];
+  readonly hygieneOutcome?: TrackEvent['hygiene_outcome'];
   readonly cliffAvoidedAt?: number;
   readonly cliffSavedUsd?: number;
   readonly inputTokens: number;
@@ -56,6 +60,7 @@ export interface SessionSavingsRollup {
   readonly turns: number;
   readonly compressedTurns: number;
   readonly savedTokens: number;
+  readonly weightedSavedTokens?: number;
   readonly savedUsd: number;
   readonly cliffSavedUsd: number;
   readonly avgCacheHitPct: number | null;
@@ -155,6 +160,7 @@ function computeTurnSnapshotWithCache(
 
   const parsedMs = Date.parse(ev.ts);
   const eventMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
+  const priceCtx = { promptTokens: inputTokens, at: eventMs, recordedSource: ev.price_source };
   const completionSec = eventMs / 1000;
   const requestStartSec = completionSec - Math.max(0, ev.duration_ms || 0) / 1000;
 
@@ -173,8 +179,9 @@ function computeTurnSnapshotWithCache(
         cacheReadTokens: cr,
       }));
 
-  const hygieneTok = Math.max(0, ev.text_hygiene_saved_tokens ?? 0);
-  const hydrationTok = Math.max(0, ev.hydration_tokens ?? 0);
+  const useText = !isOpenAI || countsOpenAITextDelta(ev.compressed, ev.reason, ev.hygiene_outcome, ev.cohort);
+  const hygieneTok = useText ? Math.max(0, ev.text_hygiene_saved_tokens ?? 0) : 0;
+  const hydrationTok = useText ? Math.max(0, ev.hydration_tokens ?? 0) : 0;
   const baselineImaged = ev.baseline_imaged_tokens ?? Math.round((ev.compressed_chars ?? 0) / 4);
   const nativeTok = Math.max(0, ev.native_injected_tokens ?? 0);
   const imageTok = ev.image_tokens ?? 0;
@@ -198,7 +205,6 @@ function computeTurnSnapshotWithCache(
       pxSha,
       ev.prefix_attribution,
     );
-    const priceCtx = { promptTokens: inp, at: eventMs };
     const oPricing = resolvePricing(ev.model, priceCtx);
     if (!oPricing.priced) {
       weightedSaved = 0;
@@ -233,7 +239,7 @@ function computeTurnSnapshotWithCache(
         cacheWriteTokens: cacheWrite,
         model: ev.model,
         warmth: oWarmth,
-      });
+      }, priceCtx);
       weightedSaved = baselineEff - actualEff;
     } else if (hygieneTok > 0 || hydrationTok > 0 || imgSaved !== 0) {
       weightedSaved = savedTokens;
@@ -268,11 +274,10 @@ function computeTurnSnapshotWithCache(
       pxSha,
       ev.prefix_attribution,
     );
-    const priceCtx = { promptTokens: inp, at: eventMs };
     const gPricing = resolvePricing(ev.model, priceCtx);
     if (!gPricing.priced) {
       weightedSaved = 0;
-    } else if (priceMode() === 'kosha') {
+    } else if (priceMode(priceCtx) === 'kosha') {
       const rates = gPricing.rates;
       if (
         gWarmth.selfBusted &&
@@ -300,8 +305,8 @@ function computeTurnSnapshotWithCache(
       };
     }
   } else {
-    const readRate = anthropicReadRate(ev.model, { promptTokens: inputTokens, at: eventMs });
-    const writeRate = anthropicWriteRate5m(ev.model, { promptTokens: inputTokens, at: eventMs });
+    const readRate = anthropicReadRate(ev.model, priceCtx);
+    const writeRate = anthropicWriteRate5m(ev.model, priceCtx);
     const actualEff = inputTokens > 0
       ? computeActualInputEffWithCacheTier(inp, cc, cr, cc1h, cc5m, readRate, writeRate)
       : 0;
@@ -386,20 +391,20 @@ function computeTurnSnapshotWithCache(
 
   const cacheHitPct = inputTokens > 0 ? round1((cachedTokens / inputTokens) * 100) : null;
 
-  const mode = priceMode();
+  const mode = priceMode(priceCtx);
   const modelKey = `${mode}:${isGoogle ? 'g' : 'o'}:${ev.model ?? ''}:${inputTokens}`;
   let rates = rateCache?.get(modelKey);
   if (!rates) {
     rates = {
       inUsd: mode === 'kosha'
-        ? inputUsdPerMtok(ev.model, { promptTokens: inputTokens, at: eventMs })
+        ? inputUsdPerMtok(ev.model, priceCtx)
         : (!isGoogle ? ASSUMED_INPUT_USD_PER_MTOK : undefined),
     };
     rateCache?.set(modelKey, rates);
   }
   const cliffUsd = ev.cliff_saved_usd ?? 0;
   const tokUsd = rates.inUsd !== undefined ? (weightedSaved * rates.inUsd) / 1_000_000 : 0;
-  const savedUsd = round6(tokUsd < 0 ? tokUsd : (cliffUsd > 0 ? Math.max(tokUsd, cliffUsd) : tokUsd));
+  const savedUsd = tokUsd >= 0 && cliffUsd > 0 ? Math.max(tokUsd, cliffUsd) : tokUsd;
 
   const stageSet = new Set<string>();
   if (ev.compressed && (ev.image_count ?? 0) > 0) stageSet.add('image');
@@ -415,20 +420,34 @@ function computeTurnSnapshotWithCache(
     status: ev.status,
     basis: hasMeasuredBaseline ? 'measured' : 'estimated',
     savedTokens,
+    ...(inputTokens > 0 && rates.inUsd !== undefined
+      ? { weightedSavedTokens: weightedSaved }
+      : {}),
     savedUsd,
     cacheHitPct,
     stages: [...stageSet],
+    ...(ev.hygiene_outcome ? { hygieneOutcome: ev.hygiene_outcome } : {}),
     ...(ev.cliff_avoided_at !== undefined ? { cliffAvoidedAt: ev.cliff_avoided_at } : {}),
-    ...(cliffUsd > 0 ? { cliffSavedUsd: round6(cliffUsd) } : {}),
+    ...(cliffUsd > 0 ? { cliffSavedUsd: cliffUsd } : {}),
     inputTokens,
     cachedTokens,
     ...(ev.first_user_sha8 ? { sessionId: ev.first_user_sha8 } : {}),
   };
 }
 
+// Sum unrounded costs across the session. A cached turn can save less than one microdollar.
+function roundedTurn(turn: TurnSavingsSnapshot): TurnSavingsSnapshot {
+  return {
+    ...turn,
+    savedUsd: round6(turn.savedUsd),
+    ...(turn.weightedSavedTokens !== undefined ? { weightedSavedTokens: round6(turn.weightedSavedTokens) } : {}),
+    ...(turn.cliffSavedUsd !== undefined ? { cliffSavedUsd: round6(turn.cliffSavedUsd) } : {}),
+  };
+}
+
 /** Compute deterministic token, cache-hit, and USD savings for one TrackEvent. */
 export function computeTurnSnapshot(ev: TrackEvent): TurnSavingsSnapshot {
-  return computeTurnSnapshotWithCache(ev);
+  return roundedTurn(computeTurnSnapshotWithCache(ev));
 }
 
 function emptyRollup(sessionId: string | null = null): SessionSavingsRollup {
@@ -666,9 +685,10 @@ export function readTurnReport(eventsFile: string, opts: ReadTurnReportOptions =
   const sessionSnapshots: TurnSavingsSnapshot[] = sessionEvents.map((ev) =>
     computeTurnSnapshotWithCache(ev, rateCache, warmthState),
   );
-  const lastTurn = sessionSnapshots[sessionSnapshots.length - 1]!;
+  const lastTurn = roundedTurn(sessionSnapshots[sessionSnapshots.length - 1]!);
 
   let savedTokens = 0;
+  let weightedSavedTokens: number | undefined = 0;
   let savedUsd = 0;
   let cliffSavedUsd = 0;
   let compressedTurns = 0;
@@ -678,6 +698,8 @@ export function readTurnReport(eventsFile: string, opts: ReadTurnReportOptions =
   for (let i = 0; i < sessionSnapshots.length; i++) {
     const snap = sessionSnapshots[i]!;
     savedTokens += snap.savedTokens;
+    if (snap.weightedSavedTokens === undefined) weightedSavedTokens = undefined;
+    else if (weightedSavedTokens !== undefined) weightedSavedTokens += snap.weightedSavedTokens;
     savedUsd += snap.savedUsd;
     cliffSavedUsd += snap.cliffSavedUsd ?? 0;
     if (snap.savedTokens > 0 || snap.stages.length > 0) compressedTurns += 1;
@@ -692,6 +714,7 @@ export function readTurnReport(eventsFile: string, opts: ReadTurnReportOptions =
     turns: sessionSnapshots.length,
     compressedTurns,
     savedTokens,
+    ...(weightedSavedTokens !== undefined ? { weightedSavedTokens: round6(weightedSavedTokens) } : {}),
     savedUsd: round6(savedUsd),
     cliffSavedUsd: round6(cliffSavedUsd),
     avgCacheHitPct: cacheTokTotal > 0 ? round1((cacheWeightSum / cacheTokTotal) * 100) : null,
@@ -723,15 +746,17 @@ function formatCompactTokens(tokens: number): string {
 }
 
 function formatSignedTokens(savedTokens: number): string {
+  if (savedTokens === 0) return '0';
   return savedTokens < 0
     ? `+${formatCompactTokens(savedTokens)}`
     : `-${formatCompactTokens(savedTokens)}`;
 }
 
-function formatUsd(usd: number): string {
+function formatUsd(usd: number, style: 'compact' | 'cli' = 'compact'): string {
   if (usd === 0) return '';
   const sign = usd > 0 ? '-' : '+';
   const abs = Math.abs(usd);
+  if (abs < (style === 'cli' ? 0.001 : 0.0001)) return `${sign}$${abs.toFixed(6)}`;
   if (abs < 0.01) return `${sign}$${abs.toFixed(4)}`;
   if (abs < 1) return `${sign}$${abs.toFixed(3)}`;
   return `${sign}$${abs.toFixed(2)}`;
@@ -744,7 +769,7 @@ export function formatTurnReportMarkdown(payload: TurnReportPayload): string {
   const modelLabel = lastTurn.model ? ` **${lastTurn.model}**` : '';
   const turnUsd = formatUsd(lastTurn.savedUsd);
   const turnUsdPart = turnUsd ? ` (${turnUsd})` : '';
-  const cachePart = lastTurn.cacheHitPct !== null ? ` · **${Math.round(lastTurn.cacheHitPct)}% cache**` : '';
+  const cachePart = lastTurn.cacheHitPct !== null ? ` · **${lastTurn.cacheHitPct}% cache**` : '';
   const stagesPart = lastTurn.stages.length > 0 ? ` · \`${lastTurn.stages.join('+')}\`` : '';
   const cliffPart =
     lastTurn.cliffAvoidedAt !== undefined ? ` · cliff <${formatCompactTokens(lastTurn.cliffAvoidedAt)} avoided` : '';
@@ -779,28 +804,43 @@ export function formatAgyHookJson(payload: TurnReportPayload): Record<string, un
   };
 }
 
-/** Compact single-line output for Claude Code `statusLine`. */
-export function formatClaudeStatusLine(payload: TurnReportPayload): string {
+function formatStatusLine(payload: TurnReportPayload, style: 'compact' | 'cli'): string {
   const { lastTurn, session } = payload;
   if (!lastTurn) return '';
   const model = lastTurn.model ? `${lastTurn.model} ` : '';
-  const turnUsd = formatUsd(lastTurn.savedUsd);
+  const turnUsd = formatUsd(lastTurn.savedUsd, style);
   const usdSuffix = turnUsd ? ` (${turnUsd})` : '';
-  const cache = lastTurn.cacheHitPct !== null ? ` | ${Math.round(lastTurn.cacheHitPct)}% cache` : '';
-  const sessUsd = formatUsd(session.savedUsd);
-  const sessPart =
-    session.turns > 1
-      ? ` | sess ${formatSignedTokens(session.savedTokens)}${sessUsd ? ` (${sessUsd})` : ''}`
-      : '';
-  return `fiche ${model}${formatSignedTokens(lastTurn.savedTokens)} tok${usdSuffix}${cache}${sessPart}`;
+  const cache = lastTurn.cacheHitPct !== null ? ` | ${lastTurn.cacheHitPct}% cache` : '';
+  const sessUsd = formatUsd(session.savedUsd, style);
+  const delta = ({ savedTokens, weightedSavedTokens }: TurnSavingsSnapshot | SessionSavingsRollup) => {
+    const raw = formatSignedTokens(savedTokens);
+    return style === 'cli' && weightedSavedTokens !== undefined
+      ? `${raw} raw tok / ${formatSignedTokens(weightedSavedTokens)} cache-weighted`
+      : `${raw} tok`;
+  };
+  const sessTokens = style === 'cli' ? delta(session) : formatSignedTokens(session.savedTokens);
+  const sessPart = session.turns > 1
+    ? ` | sess ${sessTokens}${sessUsd ? ` (${sessUsd})` : ''}`
+    : '';
+  return `fiche ${model}${delta(lastTurn)}${usdSuffix}${cache}${sessPart}`;
+}
+
+/** Compact single-line output for Claude Code `statusLine`. */
+export function formatClaudeStatusLine(payload: TurnReportPayload): string {
+  return formatStatusLine(payload, 'compact');
 }
 
 /** Compact single-line CLI output (optionally ANSI colored). */
 export function formatCliLine(payload: TurnReportPayload, color = false): string {
   const { lastTurn, session } = payload;
   if (!lastTurn) return '[fiche] no recorded turns yet';
-  const line = formatClaudeStatusLine(payload);
-  const stages = lastTurn.stages.length > 0 ? ` [${lastTurn.stages.join('+')}]` : '';
+  const line = formatStatusLine(payload, 'cli');
+  const labels: Partial<Record<NonNullable<TrackEvent['hygiene_outcome']>, string>> = {
+    no_change: 'text unchanged', off: 'text off', not_eligible: 'text skipped', holdout: 'holdout',
+  };
+  const detail = lastTurn.stages.join('+') ||
+    (lastTurn.savedTokens === 0 && lastTurn.hygieneOutcome && labels[lastTurn.hygieneOutcome]);
+  const stages = detail ? ' [' + detail + ']' : '';
   const full = `${line}${stages} (${session.turns}t)`;
   return color ? `\x1b[36m${full}\x1b[0m` : full;
 }

@@ -41,6 +41,8 @@ import { PRICES, PRICE_ALIASES, PRICE_SNAPSHOT, type PriceRow } from './prices.g
 /** What the request looks like, for picking a TTL tier, a band and a dated
  *  change. Every field is optional; an empty context prices the base row. */
 export interface PriceContext {
+  /** Offline reports may know which price table the recording proxy used. */
+  recordedSource?: PriceSource;
   /** Cache TTL the request writes, in seconds (Anthropic `ttl: "1h"` = 3600). */
   ttlSec?: number;
   /** Prompt tokens, cached included: what a provider compares to a band line. */
@@ -72,9 +74,10 @@ export const ANTHROPIC_GATE_RATES: Readonly<PriceRates> = Object.freeze({
   output: 5,
 });
 
-/** Which source is active. Anything other than `kosha` is legacy. */
-export function priceMode(): 'legacy' | 'kosha' {
-  const raw = readBrandEnv('PRICES') || '';
+/** An explicit local choice wins. Older events without a source retain legacy pricing. */
+export function priceMode(ctx?: PriceContext): 'legacy' | 'kosha' {
+  const raw = readBrandEnv('PRICES');
+  if (raw === undefined) return ctx?.recordedSource === 'kosha' ? 'kosha' : 'legacy';
   return raw.trim().toLowerCase() === 'kosha' ? 'kosha' : 'legacy';
 }
 
@@ -247,7 +250,7 @@ const UNPRICED: ResolvedPricing = Object.freeze({ priced: false, source: 'unpric
  * DEFAULT_GPT_PROFILE without being an OpenAI id is unpriced in both.
  */
 export function resolvePricing(model: string | undefined, ctx?: PriceContext): ResolvedPricing {
-  if (priceMode() === 'kosha') {
+  if (priceMode(ctx) === 'kosha') {
     const k = koshaRates(model, ctx);
     if (!k) return UNPRICED;
     return { priced: true, source: k.source as Exclude<PriceSource, 'unpriced'>, rates: k.rates };
@@ -294,7 +297,7 @@ export function requirePriceRates(model: string | undefined, ctx?: PriceContext)
  *  model is unpriced in kosha mode (the gate then passes the text through).
  *  Legacy mode keeps the historical Anthropic ratios for every model. */
 export function gateRatesFor(model: string | undefined, ctx?: PriceContext): Readonly<PriceRates> | null {
-  if (priceMode() === 'legacy') return ANTHROPIC_GATE_RATES;
+  if (priceMode(ctx) === 'legacy') return ANTHROPIC_GATE_RATES;
   return koshaRates(model, ctx)?.rates ?? null;
 }
 
@@ -302,7 +305,7 @@ export function gateRatesFor(model: string | undefined, ctx?: PriceContext): Rea
  *  unpriced models keep the historical 0.1x. Writes stay at Anthropic's
  *  published 1.25x (5m) / 2x (1h), which hold for every Claude model. */
 export function anthropicReadRate(model: string | undefined, ctx?: PriceContext): number {
-  if (priceMode() === 'legacy') return CACHE_READ_RATE;
+  if (priceMode(ctx) === 'legacy') return CACHE_READ_RATE;
   return gateRatesFor(model, ctx)?.read ?? CACHE_READ_RATE;
 }
 
@@ -312,7 +315,7 @@ export function anthropicReadRate(model: string | undefined, ctx?: PriceContext)
  * e.g. DeepSeek) return `1.0`; Claude and unpriced models keep `CACHE_CREATE_RATE` (`1.25`).
  */
 export function anthropicWriteRate5m(model: string | undefined, ctx?: PriceContext): number {
-  if (priceMode() === 'kosha') {
+  if (priceMode(ctx) === 'kosha') {
     const row = effectiveRow(priceRowFor(model, ctx?.at), ctx);
     if (row?.cwb === 'as-input') return 1;
   }
@@ -323,7 +326,7 @@ export function anthropicWriteRate5m(model: string | undefined, ctx?: PriceConte
  *  dollars, at the band and date in `ctx`, or undefined when legacy mode or
  *  the model is unpriced. */
 export function inputUsdPerMtok(model: string | undefined, ctx?: PriceContext): number | undefined {
-  if (priceMode() === 'legacy' || !koshaRates(model, ctx)) return undefined;
+  if (priceMode(ctx) === 'legacy' || !koshaRates(model, ctx)) return undefined;
   const row = effectiveRow(priceRowFor(model, ctx?.at), ctx);
   return row && row.in > 0 ? row.in : undefined;
 }
