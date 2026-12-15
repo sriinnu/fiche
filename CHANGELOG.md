@@ -4,6 +4,12 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.4
+
+- Fiche now trims eligible Codex command output on GPT-6.3 Astra even when developer messages follow the result. The cached prefix stays unchanged.
+- The CLI and menu bar show raw tokens removed and cache-weighted savings separately. The offline turn report now uses recorded Kosha pricing unless you override it.
+- Updated the worker test server's WebSocket dependency and aligned peer dependencies.
+
 ## 0.21.3
 
 - FicheBar and the dashboard now list `gpt-6.3-astra` as a text model. The December 11 Kosha snapshot prices its input, cache reads and long-context usage so compressed turns can show estimated savings.

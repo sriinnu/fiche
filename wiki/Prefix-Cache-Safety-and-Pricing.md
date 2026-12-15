@@ -24,10 +24,10 @@ Set `FICHE_PRICES=kosha` (or use built-in snapshot rows) to enable exact model-b
 
 ## Checking Astra savings
 
-`gpt-6.3-astra` uses text compression. To compare the latest turn with a daemon using Kosha prices, run the CLI with the same pricing mode. The standalone CLI defaults to legacy pricing.
+`gpt-6.3-astra` uses text compression. Fiche can trim fresh Codex command results even when developer messages follow them. The cached prefix stays unchanged. Starting with 0.21.4, the turn report uses Kosha prices when the event records Kosha as its price source. Older events without a price source use legacy pricing. Set `FICHE_PRICES` or `INKLING_PRICES` only if you want to override this choice.
 
 ```sh
-FICHE_PRICES=kosha fiche turn-report --json --no-update-cursor
+fiche turn-report --format=json --no-update-cursor
 curl -fsS http://127.0.0.1:47821/proxy-stats | jq '.by_model_today["gpt-6.3-astra"]'
 ```
 

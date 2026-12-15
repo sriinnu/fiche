@@ -45,6 +45,8 @@ Every invocation writes an isolated folder (`fiche-export-XXXXXX/`) containing:
 
 ## Zero-Token Reporting (`turn-report` & `stats`)
 
+In 0.21.4 and later, `turn-report` reads each event's recorded price source. Events without a source use legacy rates. An explicit `FICHE_PRICES` or `INKLING_PRICES` overrides that selection. In JSON, compare `lastTurn.savedTokens` (raw input removed) with `lastTurn.weightedSavedTokens` (full-price token equivalents after cache discounts). See [Astra savings](./Prefix-Cache-Safety-and-Pricing.md#checking-astra-savings) for commands to check both values.
+
 ```bash
 fiche turn-report --color               # Pretty terminal summary for latest turn + session
 fiche turn-report --format=json         # Machine-readable JSON snapshot

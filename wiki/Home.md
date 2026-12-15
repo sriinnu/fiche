@@ -10,7 +10,7 @@
 
 # `fiche` Wiki
 
-[Fiche v0.21.3](https://github.com/sriinnu/fiche/releases/tag/v0.21.3) · [npm](https://www.npmjs.com/package/@sriinnu/fiche/v/0.21.3) · [Changelog](../CHANGELOG.md#0213)
+[Fiche v0.21.4](https://github.com/sriinnu/fiche/releases/tag/v0.21.4) · [npm](https://www.npmjs.com/package/@sriinnu/fiche/v/0.21.4) · [Changelog](../CHANGELOG.md#0214)
 
 For GPT-6.3 Astra, see [Codex setup](./Coding-Agents-Setup.md) and [how to compare raw and cache-weighted savings](./Prefix-Cache-Safety-and-Pricing.md#checking-astra-savings).
 
