@@ -620,56 +620,30 @@ struct PopoverView: View {
         let isToday = controller.heroScope == .today
         let savedTokens = isToday ? (today?.savedTokens ?? 0) : (stats?.savedInputTokens ?? 0)
         let rawSaved = isToday ? (today?.rawSavedTokens ?? 0) : (stats?.rawSavedTokens ?? 0)
-        let savedPct = isToday ? (today?.savedPct ?? 0) : (stats?.savedPct ?? 0)
         let baseTokens = isToday ? (today?.baselineInputWeighted ?? 0) : (stats?.baselineInputWeighted ?? 0)
+        let savedPct = baseTokens > 0
+            ? savedTokens / baseTokens * 100
+            : (isToday ? today?.savedPct : stats?.savedPct) ?? 0
         let actualTokens = isToday ? (today?.actualInputWeighted ?? 0) : (stats?.actualInputWeighted ?? 0)
         let savedUsd = isToday ? (today?.savedUsd ?? 0) : (stats?.savedUsd ?? 0)
         let cliffUsd = isToday ? (today?.cliffSavedUsd ?? 0) : (stats?.cliffSavedUsd ?? 0)
         let scopeRequests = isToday ? (today?.requests ?? 0) : (stats?.requests ?? 0)
         let unpricedReqCount = stats?.pricingAssumptions?.usdUnpricedRequests ?? 0
         let allUnpriced = (stats?.allRequestsUnpriced ?? false)
-            && (!isToday || (abs(savedUsd) < 1e-9 && abs(savedTokens) >= 0.5))
-        let isTokenOverhead = savedTokens < -0.5
+            && (!isToday || (abs(savedUsd) < 1e-9 && savedTokens != 0))
+        let isTokenOverhead = savedTokens < 0
         let isUsdCost = !allUnpriced && savedUsd < 0
         let negColor = lossColor(theme: theme)
         let pctColor = savedPct >= 0.5 ? theme.live : (savedPct <= -0.5 ? negColor : theme.secondaryText)
-        let sessionSavedRaw = controller.lastTurn?.session?.savedTokens ?? 0
-        let weightedRatio: Double = {
-            if baseTokens > 0 {
-                return min(max(savedTokens / baseTokens, 0), 1)
-            }
-            return min(max(savedPct / 100.0, 0), 1)
-        }()
-
-        let weightedTooltip: String = {
-            if rawSaved > 0 {
-                return "Cache-weighted bill-equivalent tokens saved (\(controller.heroScope.rawValue)). Raw uncached + cached prompt tokens stripped: \(Fmt.tokens(rawSaved))."
-            }
-            if !isToday && sessionSavedRaw > 0 {
-                return "Cache-weighted bill-equivalent tokens (cache reads weighted ~0.10×–0.25×). Raw prompt tokens stripped this session: \(Fmt.tokens(sessionSavedRaw))."
-            }
-            return "Cache-weighted bill-equivalent tokens (cache reads weighted ~0.10×–0.25×)."
-        }()
+        let weightedTooltip = "Cache-weighted savings use each model’s input and cache prices. Raw tokens count the input removed before cache discounts."
 
         let usdTooltip: String = cliffUsd > 0
             ? "Estimated USD saved (\(controller.heroScope.rawValue)) using \(controller.priceMode) pricing (includes \(Fmt.usd(cliffUsd)) context-cliff avoidance)."
             : "Estimated USD saved (\(controller.heroScope.rawValue)) across weighted input & cache pricing (\(controller.priceMode) snapshot)."
 
-        let ratioTooltip: String = {
-            if savedPct >= 55 {
-                return "Deep compaction: \(Fmt.pct(savedPct)) of weighted context stripped before upstream billing."
-            }
-            if savedPct >= 25 {
-                return "Healthy compaction: \(Fmt.pct(savedPct)) weighted reduction (\(Fmt.tokens(actualTokens)) sent vs \(Fmt.tokens(baseTokens)) baseline)."
-            }
-            if savedPct > 0 {
-                return "Active compaction: \(Fmt.pct(savedPct)) weighted reduction."
-            }
-            if savedPct <= -0.5 {
-                return "Net overhead: \(Fmt.signedPctDelta(savedPct)) weighted change (\(Fmt.tokens(actualTokens)) sent vs \(Fmt.tokens(baseTokens)) baseline)."
-            }
-            return isToday ? "No compressed traffic recorded today yet." : "Awaiting compressible multi-turn traffic."
-        }()
+        let ratioTooltip = baseTokens > 0
+            ? String(format: "Weighted input was %.2f tokens before compression and %.2f after.", baseTokens, actualTokens)
+            : "No measured input for this period."
 
         return Band(isHero: true) {
             if theme.layout == .instrumentation {
@@ -715,7 +689,7 @@ struct PopoverView: View {
                 // Left: Tokens Saved (Weighted + Raw subtitle)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
-                        Text(isTokenOverhead ? "NET OVERHEAD" : "TOKENS SAVED")
+                        Text(isTokenOverhead ? "NET OVERHEAD" : "WEIGHTED SAVINGS")
                             .font(.system(size: 10, weight: .semibold))
                             .tracking(0.6)
                             .foregroundStyle(isTokenOverhead ? negColor : theme.secondaryText)
@@ -735,12 +709,8 @@ struct PopoverView: View {
                             .monospacedDigit()
                             .contentTransition(.numericText())
 
-                        if abs(savedPct) >= 0.5 || abs(savedTokens) >= 0.5 {
-                            Text(
-                                abs(savedPct) >= 0.5
-                                    ? (savedPct <= -0.5 ? "\(Fmt.signedPctDelta(savedPct)) cost" : Fmt.signedPctDelta(savedPct))
-                                    : (isTokenOverhead ? "overhead" : Fmt.signedTokenDelta(savedTokens))
-                            )
+                        if abs(savedPct) >= 1 {
+                            Text(savedPct < 0 ? "\(Fmt.signedPctDelta(savedPct)) cost" : Fmt.signedPctDelta(savedPct))
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(pctColor)
@@ -758,11 +728,9 @@ struct PopoverView: View {
                     }
 
                     Text(
-                        rawSaved > 0
-                            ? "\(Fmt.tokens(rawSaved)) raw · \(Fmt.tokens(actualTokens))/\(Fmt.tokens(baseTokens)) wtd"
-                            : (baseTokens > 0
-                                ? "\(Fmt.tokens(actualTokens)) / \(Fmt.tokens(baseTokens)) wtd"
-                                : (isToday ? "no traffic today" : "awaiting traffic"))
+                        rawSaved != 0
+                            ? "\(Fmt.tokens(abs(rawSaved))) raw tokens \(rawSaved > 0 ? "removed" : "added")"
+                            : (baseTokens > 0 ? "Raw input unchanged" : (isToday ? "no traffic today" : "awaiting traffic"))
                     )
                     .font(.system(size: theme.layout == .instrumentation ? 9.5 : 10.5))
                     .foregroundStyle(theme.secondaryText)
@@ -781,7 +749,7 @@ struct PopoverView: View {
                 // Right: Real USD Saved
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
-                        Text(isUsdCost ? "NET COST" : "REAL USD SAVED")
+                        Text(isUsdCost ? "NET COST" : "EST. USD SAVED")
                             .font(.system(size: 10, weight: .semibold))
                             .tracking(0.6)
                             .foregroundStyle(isUsdCost ? negColor : theme.secondaryText)
@@ -800,7 +768,9 @@ struct PopoverView: View {
                             .foregroundStyle(theme.secondaryText)
                             .contentTransition(.numericText())
                     } else {
-                        Text(isUsdCost ? Fmt.usd(abs(savedUsd)) : Fmt.usd(savedUsd))
+                        Text(Fmt.usd(abs(savedUsd)))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                             .font(.system(size: 22, weight: theme.bigNumberWeight, design: theme.fontDesign))
                             .fontWidth(theme.fontWidth)
                             .foregroundStyle(isUsdCost ? negColor : theme.primaryText)
@@ -831,11 +801,7 @@ struct PopoverView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
-            HeroCompressionRatioBar(
-                savedRatio: weightedRatio,
-                savedPct: savedPct,
-                hasTraffic: baseTokens > 0 || savedTokens != 0
-            )
+            HeroCompressionRatioBar(savedPct: savedPct)
             .padding(.horizontal, theme.usesInsetCards ? 14 : 16)
             .padding(.bottom, 9)
             .help(ratioTooltip)
@@ -903,9 +869,10 @@ struct PopoverView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .minimumScaleFactor(0.90)
+                        .layoutPriority(0.9)
 
                     if abs(turn.savedTokens) >= 0.5 {
-                        Text(turn.savedTokens < -0.5 ? "· \(Fmt.signedTokenDelta(turn.savedTokens)) overhead" : "· \(Fmt.signedTokenDelta(turn.savedTokens))")
+                        Text("· \(Fmt.signedTokenDelta(turn.savedTokens)) raw")
                             .foregroundStyle(
                                 turn.savedTokens < -0.5
                                     ? negColor
@@ -914,16 +881,15 @@ struct PopoverView: View {
                             .layoutPriority(1)
                     }
 
-                    let stageText: String = {
-                        if !turn.stages.isEmpty {
-                            return turn.stages.prefix(4).map { Fmt.stageLabel($0) }.joined(separator: ", ")
-                        }
-                        return turn.compressed ? "compressed" : "passthrough"
-                    }()
-
-                    Text("· \(stageText)")
-                        .lineLimit(1)
-                        .layoutPriority(0.8)
+                    if let weighted = turn.weightedSavedTokens, weighted != 0 {
+                        Text("· \(Fmt.signedTokenDelta(weighted)) weighted")
+                            .foregroundStyle(weighted < 0 ? negColor : theme.secondaryText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    } else {
+                        Text("· \(turn.stageSummary)")
+                            .lineLimit(1)
+                    }
                 }
                 .font(.system(size: stripFontSize))
                 .foregroundStyle(theme.secondaryText)
@@ -957,7 +923,7 @@ struct PopoverView: View {
         }
         .padding(.horizontal, theme.usesInsetCards ? 12 : 16)
         .padding(.vertical, 7)
-        .help("Most recent request turn processed by the Fiche proxy.")
+        .help(turn?.savingsSummary ?? "Latest proxy request across all sessions.")
     }
 
     // MARK: - Segmented / Typographic / Hardware Tab Bar
@@ -1312,7 +1278,7 @@ struct PopoverView: View {
             }
 
             if let session = controller.lastTurn?.session, session.turns > 0 {
-                SectionHeader(title: "Active Session")
+                SectionHeader(title: "Latest Session")
                 Band {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 1) {
@@ -1321,7 +1287,7 @@ struct PopoverView: View {
                                 .foregroundStyle(theme.primaryText)
                                 .monospacedDigit()
                             if let hit = session.avgCacheHitPct {
-                                Text("Avg cache hit \(Int(hit.rounded()))%")
+                                Text("Avg cache hit \(Fmt.pct(hit))")
                                     .font(.caption)
                                     .foregroundStyle(theme.secondaryText)
                                     .monospacedDigit()
@@ -1329,18 +1295,14 @@ struct PopoverView: View {
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 1) {
-                            Text(
-                                abs(session.savedTokens) >= 1
-                                    ? "\(session.savedTokens >= 0 ? Fmt.tokens(Double(session.savedTokens)) + " raw saved" : "+" + Fmt.tokens(Double(-session.savedTokens)) + " raw cost")"
-                                    : "0 raw"
-                            )
+                            let raw = Fmt.signedTokenDelta(session.savedTokens)
+                            let weighted = session.weightedSavedTokens.map { " · \(Fmt.signedTokenDelta($0)) weighted" } ?? ""
+                            Text("\(raw) raw\(weighted)")
                                 .font(.subheadline.weight(.semibold))
                                 .monospacedDigit()
-                                .foregroundStyle(
-                                    session.savedTokens > 0
-                                        ? theme.live
-                                        : (session.savedTokens < 0 ? lossColor(theme: theme) : theme.secondaryText)
-                                )
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .foregroundStyle(session.savedTokens < 0 ? lossColor(theme: theme) : theme.primaryText)
                             Text(Fmt.savingsUsd(session.savedUsd))
                                 .font(.caption)
                                 .foregroundStyle(session.savedUsd < 0 ? lossColor(theme: theme) : theme.secondaryText)
@@ -1349,7 +1311,7 @@ struct PopoverView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .help("Raw uncached + cached prompt tokens stripped across \(session.turns) turns in the active session (top KPI shows cache-weighted bill-equivalent tokens).")
+                    .help("The session of the most recent request. Raw counts include cached tokens. Weighted counts use full-price equivalents when every turn has usage and rates.")
                 }
             }
 
@@ -1480,29 +1442,13 @@ struct PopoverView: View {
                 Spacer(minLength: 6)
 
                 VStack(alignment: .trailing, spacing: 2) {
-                    HStack(spacing: 4) {
-                        if stats.savedPct >= 0.5 {
-                            Text(Fmt.savingsPct(stats.savedPct))
-                                .font(.subheadline.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(theme.live)
-                        } else if stats.savedPct <= -0.5 {
-                            Text(Fmt.savingsPct(stats.savedPct))
-                                .font(.subheadline.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(lossColor(theme: theme))
-                        } else if abs(stats.savedInputTokens) >= 0.5 {
-                            Text(Fmt.savingsTokens(stats.savedInputTokens))
-                                .font(.subheadline.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(stats.savedInputTokens > 0 ? theme.live : lossColor(theme: theme))
-                        } else {
-                            Text("0%")
-                                .font(.subheadline)
-                                .monospacedDigit()
-                                .foregroundStyle(theme.secondaryText)
-                        }
-                    }
+                    let delta = stats.savedPct != 0 ? stats.savedPct : stats.savedInputTokens
+                    Text(stats.savedPct != 0 || stats.savedInputTokens == 0
+                        ? Fmt.savingsPct(stats.savedPct)
+                        : Fmt.savingsTokens(stats.savedInputTokens))
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(delta > 0 ? theme.live : delta < 0 ? lossColor(theme: theme) : theme.secondaryText)
 
                     let unpricedModel = stats.isUnpriced
                     let modelUsdText: String = {
@@ -1515,8 +1461,8 @@ struct PopoverView: View {
                         return Fmt.savingsUsd(stats.savedUsd)
                     }()
                     Text(
-                        abs(stats.savedInputTokens) >= 0.5
-                            ? "\(Fmt.savingsTokens(stats.savedInputTokens)) wtd · \(modelUsdText)"
+                        stats.savedPct != 0 && stats.savedInputTokens != 0
+                            ? "\(Fmt.signedTokenDelta(stats.savedInputTokens)) weighted · \(modelUsdText)"
                             : modelUsdText
                     )
                     .font(.caption)
@@ -3115,15 +3061,14 @@ struct PopoverView: View {
 
 private struct HeroCompressionRatioBar: View {
     @Environment(\.theme) private var theme
-    let savedRatio: Double
     let savedPct: Double
-    let hasTraffic: Bool
 
     var body: some View {
-        let clamped = min(max(savedRatio, 0), 1)
+        let clamped = min(max(savedPct / 100, 0), 1)
         let hasPositiveFill = clamped > 0
         let negColor = theme.layout == .editorial ? theme.danger : theme.warn
-        let pctLabelColor: Color = hasPositiveFill ? theme.live : (savedPct <= -0.5 ? negColor : theme.secondaryText)
+        let pctLabelColor: Color = hasPositiveFill ? theme.live : (savedPct < 0 ? negColor : theme.secondaryText)
+        let rate = Fmt.savingsPct(savedPct)
 
         HStack(spacing: 8) {
             switch theme.layout {
@@ -3153,9 +3098,9 @@ private struct HeroCompressionRatioBar: View {
                 .frame(height: 8)
                 .animation(.spring(response: 0.45, dampingFraction: 0.78), value: clamped)
 
-                Text(hasTraffic ? (savedPct <= -0.5 ? "\(Fmt.signedPctDelta(savedPct)) cost" : (savedPct < 0 ? Fmt.signedPctDelta(savedPct) : "\(Fmt.pct(savedPct)) pruned")) : "0% pruned")
+                Text(rate)
                     .font(.system(size: 9.5, weight: .medium, design: theme.fontDesign))
-                    .foregroundStyle(savedPct <= -0.5 ? negColor : theme.secondaryText)
+                    .foregroundStyle(savedPct < 0 ? negColor : theme.secondaryText)
                     .monospacedDigit()
                     .lineLimit(1)
 
@@ -3186,9 +3131,9 @@ private struct HeroCompressionRatioBar: View {
                 .frame(height: 6)
                 .animation(.spring(response: 0.45, dampingFraction: 0.78), value: clamped)
 
-                Text(hasTraffic ? (savedPct <= -0.5 ? "\(Fmt.signedPctDelta(savedPct)) cost" : (savedPct < 0 ? Fmt.signedPctDelta(savedPct) : "\(Fmt.pct(savedPct)) saved")) : "0%")
+                Text(rate)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(savedPct <= -0.5 ? negColor : theme.secondaryText)
+                    .foregroundStyle(savedPct < 0 ? negColor : theme.secondaryText)
                     .monospacedDigit()
                     .lineLimit(1)
 
@@ -3216,9 +3161,9 @@ private struct HeroCompressionRatioBar: View {
                 }
                 .animation(.spring(response: 0.45, dampingFraction: 0.78), value: clamped)
 
-                Text(hasTraffic ? (savedPct < 0 ? Fmt.signedPctDelta(savedPct) : Fmt.pct(savedPct)) : "0%")
+                Text(rate)
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(hasPositiveFill ? theme.accent : (savedPct <= -0.5 ? negColor : theme.tertiaryText))
+                    .foregroundStyle(hasPositiveFill ? theme.accent : (savedPct < 0 ? negColor : theme.tertiaryText))
                     .monospacedDigit()
                     .lineLimit(1)
 
@@ -3246,9 +3191,9 @@ private struct HeroCompressionRatioBar: View {
                 }
                 .animation(.spring(response: 0.45, dampingFraction: 0.78), value: clamped)
 
-                Text(hasTraffic ? (savedPct <= -0.5 ? "\(Fmt.signedPctDelta(savedPct)) cost" : (savedPct < 0 ? Fmt.signedPctDelta(savedPct) : "\(Fmt.pct(savedPct)) saved")) : "0%")
+                Text(rate)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(hasPositiveFill ? pctLabelColor : (savedPct <= -0.5 ? negColor : theme.tertiaryText))
+                    .foregroundStyle(hasPositiveFill ? pctLabelColor : (savedPct < 0 ? negColor : theme.tertiaryText))
                     .monospacedDigit()
                     .lineLimit(1)
 
@@ -3284,9 +3229,9 @@ private struct HeroCompressionRatioBar: View {
                 .frame(height: 6)
                 .animation(.spring(response: 0.45, dampingFraction: 0.78), value: clamped)
 
-                Text(hasTraffic ? (savedPct <= -0.5 ? "\(Fmt.signedPctDelta(savedPct)) cost" : (savedPct < 0 ? Fmt.signedPctDelta(savedPct) : "\(Fmt.pct(savedPct)) saved")) : "0%")
+                Text(rate)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(savedPct <= -0.5 ? negColor : theme.secondaryText)
+                    .foregroundStyle(savedPct < 0 ? negColor : theme.secondaryText)
                     .monospacedDigit()
                     .lineLimit(1)
             }
@@ -4249,7 +4194,7 @@ private struct SavingsHeatmapView: View {
         if cell.isPlaceholder {
             return .clear
         }
-        if cell.requests == 0 || abs(cell.value) < (metric == .usd ? 1e-6 : 0.5) {
+        if cell.requests == 0 || cell.value == 0 {
             return cell.requests > 0 ? theme.secondaryText.opacity(0.28) : theme.controlRail
         }
         if cell.value > 0 {

@@ -50,6 +50,7 @@ import {
 } from './core/baseline.js';
 import {
   computeOpenAIActualInputEff,
+  countsOpenAITextDelta,
   computeOpenAIBaselineRawTokens,
   computeOpenAISessionBaselineInputEff,
   deriveOpenAIBaselineWarmth,
@@ -533,15 +534,14 @@ function gptEff(args: {
   rawBaseline: number;
 } {
   const { model, inputTokens: inp, outputTokens: out, cachedTokens: cached } = args;
-  const { imageTokens, baselineImagedTokens, nativeInjectedTokens, compressed } = args;
+  const imageTokens = args.compressed ? args.imageTokens : 0;
+  const baselineImagedTokens = args.compressed ? args.baselineImagedTokens : 0;
+  const nativeInjectedTokens = args.compressed ? args.nativeInjectedTokens : 0;
   const hygieneTok = Math.max(0, args.textHygieneSavedTokens ?? 0);
   const hydTok = Math.max(0, args.hydrationTokens ?? 0);
   const haveUsage = inp > 0 || out > 0;
-  // The transform measured what the imaged content would have cost as o200k
-  // text (or deterministic text hygiene saved tokens); without it there is no
-  // counterfactual to credit.
   const haveBaseline = baselineImagedTokens > 0 || hygieneTok > 0 || hydTok > 0;
-  const creditRawSaving = haveBaseline && haveUsage && compressed;
+  const creditRawSaving = haveBaseline && haveUsage;
   const rawActual = inp;
   const rawBaseline = computeOpenAIBaselineRawTokens(
     inp, imageTokens, baselineImagedTokens, nativeInjectedTokens, hygieneTok, hydTok,
@@ -1568,7 +1568,6 @@ export class DashboardState {
 
     const u = ev.usage;
     const info = ev.info;
-    const compressed = info?.compressed === true;
     const eventMs =
       typeof ev.ts === 'number' && Number.isFinite(ev.ts) ? ev.ts : Date.now();
 
@@ -1598,7 +1597,10 @@ export class DashboardState {
     let cacheReadForRow: number; // tokens to surface in the "Cache hits" column
     let warmForRow: boolean; // did the TEXT baseline read warm? Server-observed:
     // Anthropic cr>0 or GPT cached_tokens>0. Drives Context Map narration.
-    const hydrationTok = Math.max(0, info?.hydrationTokens ?? 0);
+    const useText = !gpt || countsOpenAITextDelta(info?.compressed, info?.reason, info?.hygieneOutcome, info?.cohort);
+    const hygieneTok = useText ? info?.textHygieneSavedTokens ?? 0 : 0;
+    const compressed = info?.compressed === true || (gpt && hygieneTok > 0);
+    const hydrationTok = useText ? Math.max(0, info?.hydrationTokens ?? 0) : 0;
 
     if (google) {
       const sidGoogle = info?.firstUserSha8;
@@ -1630,7 +1632,7 @@ export class DashboardState {
         imageTokens: info?.imageTokens ?? 0,
         baselineImagedTokens: info?.baselineImagedTokens ?? 0,
         nativeInjectedTokens: info?.nativeInjectedTokens ?? 0,
-        textHygieneSavedTokens: info?.textHygieneSavedTokens ?? 0,
+        textHygieneSavedTokens: hygieneTok,
         hydrationTokens: hydrationTok,
         warmth: warmthGoogle,
       });
@@ -1689,10 +1691,10 @@ export class DashboardState {
         imageTokens: info?.imageTokens ?? 0,
         baselineImagedTokens: info?.baselineImagedTokens ?? 0,
         nativeInjectedTokens: info?.nativeInjectedTokens ?? 0,
-        textHygieneSavedTokens: info?.textHygieneSavedTokens ?? 0,
+        textHygieneSavedTokens: hygieneTok,
         hydrationTokens: hydrationTok,
         warmth: warmthGpt,
-        compressed,
+        compressed: info?.compressed === true,
       });
       if (typeof sidGpt === 'string' && sidGpt.length > 0 && e.haveUsage) {
         this.lruSet(
@@ -1781,7 +1783,6 @@ export class DashboardState {
             writeRateNow,
           )
         : actualInputEff;
-      const hygieneTok = info?.textHygieneSavedTokens ?? 0;
       let syntheticRawBaseline = 0;
       if (!haveBaseline && compressed && haveUsage && (hygieneTok > 0 || hydrationTok > 0) && (info?.imageCount ?? 0) === 0) {
         haveBaseline = true;
@@ -1879,8 +1880,7 @@ export class DashboardState {
     }
 
     const imageCount = info?.imageCount ?? 0;
-    const hygieneTok = info?.textHygieneSavedTokens ?? 0;
-    const hygieneChars = info?.textHygieneSavedChars ?? 0;
+    const hygieneChars = useText ? info?.textHygieneSavedChars ?? 0 : 0;
     const hygieneStages = info?.textHygieneStages;
     const { opticalCompressed, textOnlyCompressed, compressionMode } = this.classifyCompressionMode(
       compressed,
@@ -2188,7 +2188,6 @@ export class DashboardState {
           const cc5m = finiteOptNum(t.cache_create_5m_tokens);
           const cc1h = finiteNum(t.cache_create_1h_tokens);
           const cr = finiteNum(t.cache_read_tokens);
-          const compressed = t.compressed === true;
           const gpt = isOpenAIEvent(t.path, t.accounting_provider);
           const google = isGoogleEvent(t.path, t.accounting_provider);
 
@@ -2212,9 +2211,11 @@ export class DashboardState {
           const imageTok = finiteNum((t as { image_tokens?: unknown }).image_tokens);
           const baselineImagedTok = finiteNum((t as { baseline_imaged_tokens?: unknown }).baseline_imaged_tokens);
           const nativeInjectedTok = finiteNum((t as { native_injected_tokens?: unknown }).native_injected_tokens);
-          const hygieneTok = finiteNum(t.text_hygiene_saved_tokens);
-          const hygieneChars = finiteNum(t.text_hygiene_saved_chars);
-          const hydrationTok = Math.max(0, finiteNum(t.hydration_tokens));
+          const useText = !gpt || countsOpenAITextDelta(t.compressed, t.reason, t.hygiene_outcome, t.cohort);
+          const hygieneTok = useText ? finiteNum(t.text_hygiene_saved_tokens) : 0;
+          const compressed = t.compressed === true || (gpt && hygieneTok > 0);
+          const hygieneChars = useText ? finiteNum(t.text_hygiene_saved_chars) : 0;
+          const hydrationTok = useText ? Math.max(0, finiteNum(t.hydration_tokens)) : 0;
           const writeTok = finiteNum(t.cache_write_tokens);
           const imageCount = finiteNum((t as { image_count?: unknown }).image_count);
           const durationMs = Math.max(0, finiteNum(t.duration_ms));
@@ -2310,7 +2311,7 @@ export class DashboardState {
               textHygieneSavedTokens: hygieneTok,
               hydrationTokens: hydrationTok,
               warmth: warmthGptR,
-              compressed,
+              compressed: t.compressed === true,
             });
             if (typeof sidGptR === 'string' && sidGptR.length > 0 && e.haveUsage) {
               this.lruSet(
@@ -2856,12 +2857,12 @@ export class DashboardState {
         compressed: sum.compressed,
         imaged: sum.imaged,
         text_compressed: sum.textCompressed,
-        baseline_input_weighted: Math.round(sum.baselineInputWeighted),
-        actual_input_weighted: Math.round(sum.actualInputWeighted),
-        saved_tokens: Math.round(savedTok),
+        baseline_input_weighted: round4(sum.baselineInputWeighted),
+        actual_input_weighted: round4(sum.actualInputWeighted),
+        saved_tokens: round4(savedTok),
         raw_saved_tokens: Math.round(sum.rawSavedTokens),
-        saved_pct: sum.baselineInputWeighted > 0 ? round1((savedTok / sum.baselineInputWeighted) * 100) : 0,
-        saved_usd: round4(usd),
+        saved_pct: sum.baselineInputWeighted > 0 ? round6((savedTok / sum.baselineInputWeighted) * 100) : 0,
+        saved_usd: round6(usd),
         cliff_saved_usd: round4(sum.cliffSavedUsd),
       };
     };
@@ -2912,74 +2913,52 @@ export class DashboardState {
       usd_unpriced_requests: number;
       hydration_tokens: number;
     };
-    type ModelAccumSource = {
-      requests: number;
-      compressed: number;
-      imaged: number;
-      textCompressed: number;
-      baselineInputWeighted: number;
-      actualInputWeighted: number;
-      rawSavedTokens: number;
-      pricedBaselineInputWeighted: number;
-      pricedActualInputWeighted: number;
-      pricedSavedUsd: number;
-      cliffAvoidedEvents: number;
-      cliffSavedUsd: number;
-      usdPricedRequests: number;
-      usdUnpricedRequests: number;
-      hydrationTokens: number;
-    };
-    const mergeModelStatsRow = (
-      target: Record<string, ModelStatsWithPricing>,
-      key: string,
-      src: ModelAccumSource,
-    ): void => {
-      const rowBaseline = Math.round(src.baselineInputWeighted);
-      const rowActual = Math.round(src.actualInputWeighted);
-      const rowSavedTokens = Math.round(src.baselineInputWeighted - src.actualInputWeighted);
-      const rowRawSaved = Math.round(src.rawSavedTokens);
-      const rowSavedUsd = round4(
-        priceMode() === 'kosha'
-          ? src.pricedSavedUsd
-          : ((src.pricedBaselineInputWeighted - src.pricedActualInputWeighted) * ASSUMED_INPUT_USD_PER_MTOK) / 1e6,
-      );
-      const prev = target[key];
-      if (prev) {
-        const nextBaseline = prev.baseline_input_weighted + rowBaseline;
-        const nextSaved = prev.saved_tokens + rowSavedTokens;
-        const nextUsdPriced = prev.usd_priced_requests + src.usdPricedRequests;
-        const nextUsdUnpriced = prev.usd_unpriced_requests + src.usdUnpricedRequests;
-        target[key] = {
-          requests: prev.requests + src.requests,
-          compressed: prev.compressed + src.compressed,
-          imaged: prev.imaged + src.imaged,
-          text_compressed: prev.text_compressed + src.textCompressed,
-          baseline_input_weighted: nextBaseline,
-          actual_input_weighted: prev.actual_input_weighted + rowActual,
-          saved_tokens: nextSaved,
-          raw_saved_tokens: prev.raw_saved_tokens + rowRawSaved,
-          saved_pct: nextBaseline > 0 ? Math.round((nextSaved / nextBaseline) * 1000) / 10 : 0,
-          saved_usd: round4(prev.saved_usd + rowSavedUsd),
-          cliff_avoided_events: prev.cliff_avoided_events + src.cliffAvoidedEvents,
-          cliff_saved_usd: round4(prev.cliff_saved_usd + src.cliffSavedUsd),
-          priced: isPricedModel(key) && (nextUsdUnpriced === 0 || nextUsdPriced > 0),
-          price_source: priceSourceFor(key),
-          usd_priced_requests: nextUsdPriced,
-          usd_unpriced_requests: nextUsdUnpriced,
-          hydration_tokens: prev.hydration_tokens + src.hydrationTokens,
-        };
+    // Accumulate at full precision. Rounding small cached savings once per day
+    // would make the seven-day total disagree with the same requests in a session.
+    const buildModelRows = (days?: number): Record<string, ModelStatsWithPricing> => {
+      const sums = new Map<string, DailyBucket>();
+      const addModels = (source: ReadonlyMap<string, DailyBucket | Totals>, otherSupported: boolean) => {
+        for (const [model, src] of source) {
+          if (!this.isModelIncludedInStats(model, src.textHygieneSavedTokens, otherSupported)) continue;
+          const key = model || 'unknown';
+          const sum = sums.get(key) ?? emptyDailyBucket();
+          addDailyBucketInPlace(sum, 'compressed' in src ? src : {
+            ...src,
+            compressed: src.compressedRequests,
+            imaged: src.imagedRequests,
+            textCompressed: src.textCompressedRequests,
+          });
+          sums.set(key, sum);
+        }
+      };
+      if (days === undefined) {
+        addModels(this.totalsByModel, this.otherHasSupportedModel);
       } else {
-        target[key] = {
+        for (let offset = days - 1; offset >= 0; offset--) {
+          const date = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate() - offset);
+          const key = localDateKey(date.getTime());
+          const daily = this.dailyByDateModel.get(key);
+          if (daily) addModels(daily, this.dailyOtherSupported.get(key) === true);
+        }
+      }
+
+      const rows: Record<string, ModelStatsWithPricing> = Object.create(null);
+      for (const [key, src] of sums) {
+        const saved = src.baselineInputWeighted - src.actualInputWeighted;
+        const usd = priceMode() === 'kosha'
+          ? src.pricedSavedUsd
+          : ((src.pricedBaselineInputWeighted - src.pricedActualInputWeighted) * ASSUMED_INPUT_USD_PER_MTOK) / 1e6;
+        rows[key] = {
           requests: src.requests,
           compressed: src.compressed,
           imaged: src.imaged,
           text_compressed: src.textCompressed,
-          baseline_input_weighted: rowBaseline,
-          actual_input_weighted: rowActual,
-          saved_tokens: rowSavedTokens,
-          raw_saved_tokens: rowRawSaved,
-          saved_pct: rowBaseline > 0 ? Math.round((rowSavedTokens / rowBaseline) * 1000) / 10 : 0,
-          saved_usd: rowSavedUsd,
+          baseline_input_weighted: round4(src.baselineInputWeighted),
+          actual_input_weighted: round4(src.actualInputWeighted),
+          saved_tokens: round4(saved),
+          raw_saved_tokens: Math.round(src.rawSavedTokens),
+          saved_pct: src.baselineInputWeighted > 0 ? round6((saved / src.baselineInputWeighted) * 100) : 0,
+          saved_usd: round6(usd),
           cliff_avoided_events: src.cliffAvoidedEvents,
           cliff_saved_usd: round4(src.cliffSavedUsd),
           priced: isPricedModel(key) && (src.usdUnpricedRequests === 0 || src.usdPricedRequests > 0),
@@ -2989,23 +2968,7 @@ export class DashboardState {
           hydration_tokens: src.hydrationTokens,
         };
       }
-    };
-    const buildWindowedByModel = (dayCount: number): Record<string, ModelStatsWithPricing> => {
-      const windowed: Record<string, ModelStatsWithPricing> = {};
-      for (let offset = dayCount - 1; offset >= 0; offset--) {
-        const d = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate() - offset);
-        const dateKey = localDateKey(d.getTime());
-        const byModelMap = this.dailyByDateModel.get(dateKey);
-        if (!byModelMap) continue;
-        const dayOtherSupported = this.dailyOtherSupported.get(dateKey) === true;
-        for (const [model, b] of byModelMap) {
-          if (!this.isModelIncludedInStats(model, b.textHygieneSavedTokens, dayOtherSupported)) {
-            continue;
-          }
-          mergeModelStatsRow(windowed, model || 'unknown', b);
-        }
-      }
-      return windowed;
+      return rows;
     };
 
     const uptimeSec = nowMs / 1000 - totals.startedAt;
@@ -3014,24 +2977,24 @@ export class DashboardState {
       compressed_requests: totals.compressedRequests,
       imaged_requests: totals.imagedRequests,
       text_compressed_requests: totals.textCompressedRequests,
-      baseline_input_weighted: Math.round(baseline),
-      actual_input_weighted: Math.round(actual),
-      saved_input_tokens: Math.round(saved),
+      baseline_input_weighted: round4(baseline),
+      actual_input_weighted: round4(actual),
+      saved_input_tokens: round4(saved),
       raw_saved_tokens: Math.round(totals.rawSavedTokens),
       // saved_pct kept for back-compat with existing dashboard HTML; it is
       // the input-only number. New code should read saved_pct_input_only.
-      saved_pct: round1(pctInput),
-      saved_pct_input_only: round1(pctInput),
-      saved_pct_of_total_bill: round1(pctTotal),
+      saved_pct: round6(pctInput),
+      saved_pct_input_only: round6(pctInput),
+      saved_pct_of_total_bill: round6(pctTotal),
       // Honest "share of total bill saved" — measured-rows numerator over
       // ALL paid requests in the denominator (compressed + passthrough +
       // probe-failed). This is the number users actually want when they
       // ask "is inkling helping". Negative when flap-pollution from
       // passthrough turns exceeds the collapse win on measured turns.
-      saved_pct_of_all_spend: round1(pctAllSpend),
-      all_baseline_equivalent_weighted: Math.round(allBaselineEquiv),
-      all_actual_input_weighted: Math.round(allActual),
-      all_output_weighted: Math.round(allOutput),
+      saved_pct_of_all_spend: round6(pctAllSpend),
+      all_baseline_equivalent_weighted: round4(allBaselineEquiv),
+      all_actual_input_weighted: round4(allActual),
+      all_output_weighted: round4(allOutput),
       all_usage_requests: totals.allUsageRequests,
       // Direct observed split — replaces "share of spend saved" as the
       // headline. Total actual $ and average $/req per path, plus a delta
@@ -3039,21 +3002,21 @@ export class DashboardState {
       // bucket is what each path actually billed.
       compressed_paid_requests: totals.compressedPaidRequests,
       passthrough_paid_requests: totals.passthroughPaidRequests,
-      compressed_actual_usd: round4(compressedActualUsd),
-      passthrough_actual_usd: round4(passthroughActualUsd),
-      compressed_avg_usd_per_request: round4(compressedAvgUsd),
-      passthrough_avg_usd_per_request: round4(passthroughAvgUsd),
-      compressed_minus_passthrough_avg_usd: round4(splitDeltaUsd),
+      compressed_actual_usd: round6(compressedActualUsd),
+      passthrough_actual_usd: round6(passthroughActualUsd),
+      compressed_avg_usd_per_request: round6(compressedAvgUsd),
+      passthrough_avg_usd_per_request: round6(passthroughAvgUsd),
+      compressed_minus_passthrough_avg_usd: round6(splitDeltaUsd),
       split_sufficient_sample: splitSufficient,
       split_min_sample_per_bucket: SUFFICIENT,
       // Legacy: every saved token at the assumed $10/MTok. Kosha: each row at
       // its own model's input price; unpriced rows are left out and counted.
-      saved_usd: round4(priceMode() === 'kosha'
+      saved_usd: round6(priceMode() === 'kosha'
         ? totals.pricedSavedUsd
         : (pricedSaved * ASSUMED_INPUT_USD_PER_MTOK) / 1e6),
-      output_weighted: Math.round(output),
-      baseline_token_equivalent: Math.round(baselineTotal),
-      actual_token_equivalent: Math.round(actualTotal),
+      output_weighted: round4(output),
+      baseline_token_equivalent: round4(baselineTotal),
+      actual_token_equivalent: round4(actualTotal),
       pricing_assumptions: {
         input_per_mtok: ASSUMED_INPUT_USD_PER_MTOK,
         output_multiplier: OUTPUT_TOKEN_RATE,
@@ -3092,34 +3055,9 @@ export class DashboardState {
       compression_enabled: this.compressionEnabled,
       allowed_models: getAllowedModelBases(),
       enabled_providers: getEnabledProviders(),
-      by_model: (() => {
-        const byModel: Record<string, ModelStatsWithPricing> = {};
-        for (const [model, t] of this.totalsByModel) {
-          if (!this.isModelIncludedInStats(model, t.textHygieneSavedTokens, this.otherHasSupportedModel)) {
-            continue;
-          }
-          mergeModelStatsRow(byModel, model || 'unknown', {
-            requests: t.requests,
-            compressed: t.compressedRequests,
-            imaged: t.imagedRequests,
-            textCompressed: t.textCompressedRequests,
-            baselineInputWeighted: t.baselineInputWeighted,
-            actualInputWeighted: t.actualInputWeighted,
-            rawSavedTokens: t.rawSavedTokens,
-            pricedBaselineInputWeighted: t.pricedBaselineInputWeighted,
-            pricedActualInputWeighted: t.pricedActualInputWeighted,
-            pricedSavedUsd: t.pricedSavedUsd,
-            cliffAvoidedEvents: t.cliffAvoidedEvents,
-            cliffSavedUsd: t.cliffSavedUsd,
-            usdPricedRequests: t.usdPricedRequests,
-            usdUnpricedRequests: t.usdUnpricedRequests,
-            hydrationTokens: t.hydrationTokens,
-          });
-        }
-        return byModel;
-      })(),
-      by_model_today: buildWindowedByModel(1),
-      by_model_7d: buildWindowedByModel(7),
+      by_model: buildModelRows(),
+      by_model_today: buildModelRows(1),
+      by_model_7d: buildModelRows(7),
       today: daily[daily.length - 1],
       daily,
       hourly_today,
@@ -3942,6 +3880,9 @@ function round1(n: number): number {
 }
 function round4(n: number): number {
   return Math.round(n * 10000) / 10000;
+}
+function round6(n: number): number {
+  return Math.round(n * 1_000_000) / 1_000_000;
 }
 
 /** Result of route-matching a dashboard URL. The legacy `kind` values

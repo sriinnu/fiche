@@ -31,6 +31,7 @@ import {
 import { getAllowedModelBases } from './applicability.js';
 import { readBrandEnv } from './env.js';
 import { CasiIndex, createCasiIndex } from './casi-delta.js';
+import { forwardedResponsesCount } from './prefix-attribution.js';
 import { getGlobalPrefixTape, INITIAL_PREFIX_HASH, tapeHash64Hex } from './prefix-tape.js';
 import { gptTokenCount, hasLongUnbrokenBpeChunk } from './gpt-tokens.js';
 import { resolvePriceRates } from './pricing.js';
@@ -595,6 +596,37 @@ function longestCommonSlashPrefix(paths: readonly string[]): string {
   }
   const lastSlash = prefix.lastIndexOf('/');
   return lastSlash >= 0 ? prefix.slice(0, lastSlash + 1) : '';
+}
+
+// Counts delimit each group even when other commands emit numbered lines after it.
+function groupSearchHits(text: string): string | null {
+  if (text.length > TOKEN_EXACT_LIMIT_CHARS || !text.includes('/') || !text.includes(':') || text.includes('\r') || text.includes('\x1b') ||
+      text.includes('```') || text.includes(' matches)') || isCodeOrDiffProtected(text)) return null;
+  const lines = text.split('\n');
+  if (lines.some(line => DIFF_HEADER_RE.test(line))) return null;
+  const hit = /^([\w./-]{12,512}):([1-9]\d{0,7}):/;
+  let changed = false;
+  for (let i = 0; i < lines.length;) {
+    const first = hit.exec(lines[i]!);
+    if (!first) { i++; continue; }
+    const path = first[1]!;
+    let last = Number(first[2]);
+    let j = i + 1;
+    let ordered = true;
+    for (; j < lines.length; j++) {
+      const next = hit.exec(lines[j]!);
+      if (next?.[1] !== path) break;
+      if (Number(next[2]) <= last) ordered = false;
+      last = Number(next[2]);
+    }
+    if (ordered && j - i >= 3 && path.includes('/') && /\.\w+$/.test(path)) {
+      for (let k = i; k < j; k++) lines[k] = lines[k]!.slice(path.length + 1);
+      lines[i] = path + ' (' + (j - i) + ' matches)\n' + lines[i];
+      changed = true;
+    }
+    i = j;
+  }
+  return changed ? lines.join('\n') : null;
 }
 
 /**
@@ -1632,14 +1664,17 @@ export function buildOpticalToolSealKey(refId: string, rawText: string): string 
   return `oai_opt_tr:${refId}\0${rawText.length}:${tapeHash64Hex(rawText)}`;
 }
 
+type WireToolSlot = TextEpochBlock & { execHeader?: string; searchOutput?: boolean };
+
 function runWireTextEngine(args: {
   tools?: unknown[];
   wire: ToolSchemaWire;
   staticSlots: readonly StaticTextSlot[];
-  toolSlots: readonly TextEpochBlock[];
+  toolSlots: readonly WireToolSlot[];
   userSlots?: readonly TextEpochBlock[];
   seedBlocks?: readonly SeedBlock[];
   totalMessages: number;
+  forwardedCount?: number;
   msgTotalTokens?: readonly number[];
   cacheBreakpoints?: readonly CacheBreakpointMarker[];
   rawReq: unknown;
@@ -1894,8 +1929,10 @@ function runWireTextEngine(args: {
     const tSlot = toolSlots[i]!;
     const cur = origToolTexts[i]!;
     const origHash = tapeHash64Hex(cur);
-    const stage2SlotSig = `${tSlot.refId}\0${cur.length}:${origHash}`;
-    const alreadySealedStage2 = Boolean(sessionKey && hasStage2SealKey(sessionKey, stage2SlotSig));
+    const signature = `${tSlot.refId}\0${cur.length}:${origHash}`;
+    const sealField = tSlot.execHeader ? 'sealedExecHeaders' : 'sealedStage2SlotKeys';
+    const stage2SlotSig = tSlot.execHeader ? tapeHash64Hex(signature) : signature;
+    const alreadySealedStage2 = hasStage2SealKey(sessionKey, stage2SlotSig, sealField);
     // Budget cutoff skips unsealed compression work, never sealed prefix replays.
     if (!alreadySealedStage2 && isBudgetExceeded()) {
       continue;
@@ -1904,23 +1941,24 @@ function runWireTextEngine(args: {
       continue;
     }
     if (immutablePrefix && !alreadySealedStage2) {
-      const covered = coveringBreakpointInfo(
+      const coverage = coveringBreakpointInfo(
         tSlot.msgIndex,
         tSlot.blockIndex ?? 0,
         cacheBreakpoints,
         msgTotalTokens,
         totalMessages,
-      ).downstreamTokens > 0;
-      // In Bold A mode, freeze unsealed historical blocks so prefix bytes never shift later.
-      const behindFrontier = totalMessages >= 3 && tSlot.msgIndex < totalMessages - 2;
+      );
+      const covered = wire === 'openai_responses' ? coverage.coveringTtlSec > 0 : coverage.downstreamTokens > 0;
+      // Developer messages can follow a whole batch of fresh tool results.
+      const behindFrontier = tSlot.msgIndex < (args.forwardedCount ?? totalMessages - 2);
       if (covered || behindFrontier) {
         continue;
       }
     }
     const allowDensityPrune = effectiveOpts?.enableDensityPrune !== false;
     const memoKey =
-      cur.length >= 64 && cur.length <= MAX_HYGIENE_BLOCK_CHARS
-        ? `${stage2PolicyKey}:${allowDensityPrune ? '1' : '0'}\0${tSlot.refId}\0${tSlot.toolName ?? ''}\0${cur.length}:${origHash}`
+      (tSlot.execHeader || cur.length >= 64) && cur.length <= MAX_HYGIENE_BLOCK_CHARS
+        ? `${stage2PolicyKey}:${allowDensityPrune ? '1' : '0'}\0${tSlot.refId}\0${tSlot.searchOutput ? 'search:' : ''}${tSlot.toolName ?? ''}\0${cur.length}:${origHash}`
         : undefined;
     let cleaned = memoKey ? tape.getStage2(memoKey) : undefined;
     if (!cleaned) {
@@ -1930,11 +1968,18 @@ function runWireTextEngine(args: {
         refId: tSlot.refId,
         ...(tSlot.toolName ? { toolName: tSlot.toolName } : {}),
       };
-      const fresh = cleanToolOutputCore(cur, slotOpts);
+      let fresh = tSlot.execHeader
+        ? { text: tSlot.execHeader, changed: true, stages: ['codex_exec'] }
+        : cleanToolOutputCore(cur, slotOpts);
+      if (!fresh.changed && tSlot.searchOutput) {
+        const grouped = groupSearchHits(cur);
+        if (grouped) fresh = { text: grouped, changed: true, stages: ['search_hits'] };
+      }
       const savedEst =
         fresh.changed && fresh.text.length < cur.length
           ? estimateTokensSavedSourced(cur, fresh.text)
           : undefined;
+      if (fresh.stages.includes('search_hits') && (!savedEst?.tokens || savedEst.charEstimated)) continue;
       cleaned = {
         text: fresh.text,
         changed: fresh.changed,
@@ -1966,6 +2011,11 @@ function runWireTextEngine(args: {
     ) {
       continue;
     }
+    if (sessionKey && !alreadySealedStage2) {
+      const sealed = recordStage2SealKey(sessionKey, stage2SlotSig, sealField);
+      // A full table cannot replay another changed block on the next turn.
+      if (immutablePrefix && !sealed) continue;
+    }
     tSlot.setText(cleaned.text);
     stage2AppliedTexts[i] = cleaned.text;
     if (cleaned.savedTokens !== undefined) {
@@ -1974,7 +2024,6 @@ function runWireTextEngine(args: {
         charEstimated: cleaned.savedTokensCharEstimated === true,
       };
     }
-    if (sessionKey) recordStage2SealKey(sessionKey, stage2SlotSig);
     stage2SavedChars += cur.length - cleaned.text.length;
     for (const s of cleaned.stages) slotStages[i]!.push(s);
     if (immutablePrefix) slotStages[i]!.push('immutable_prefix');
@@ -2907,7 +2956,7 @@ export function applyOpenAIResponsesTextHygiene(
     prompt_cache_retention?: unknown;
     prompt_cache_breakpoint?: unknown;
   },
-  opts?: TextHygieneOptions,
+  opts?: TextHygieneOptions & { threadKey?: string },
 ): WireHygieneStats {
   const staticSlots: StaticTextSlot[] = [];
   if (typeof req.instructions === 'string') {
@@ -2919,10 +2968,10 @@ export function applyOpenAIResponsesTextHygiene(
     });
   }
 
-  const toolSlots: TextEpochBlock[] = [];
+  const toolSlots: WireToolSlot[] = [];
   const userSlots: TextEpochBlock[] = [];
   const seedBlocks: SeedBlock[] = [];
-  const toolNameById = new Map<string, string>();
+  const toolById = new Map<string, { name: string; exec: boolean; search: boolean }>();
   const cacheBreakpoints: CacheBreakpointMarker[] = [];
   const defaultRetentionTtl = req.prompt_cache_retention === '24h' ? 86400 : 300;
   if (Array.isArray(req.tools)) {
@@ -2990,8 +3039,11 @@ export function applyOpenAIResponsesTextHygiene(
     leadingStatic = false;
     if (item.type === 'function_call' || item.type === 'custom_tool_call') {
       if (typeof item.name === 'string') {
-        if (typeof item.call_id === 'string' && item.call_id) toolNameById.set(item.call_id, item.name);
-        if (typeof item.id === 'string' && item.id) toolNameById.set(item.id, item.name);
+        const exec = item.type === 'custom_tool_call' && item.name === 'exec';
+        const search = exec && typeof item.input === 'string' && /(?:^|[\s'"`;&|])(?:rg|grep)[ \t]/.test(item.input);
+        const tool = { name: item.name, exec, search };
+        if (typeof item.call_id === 'string' && item.call_id) toolById.set(item.call_id, tool);
+        if (typeof item.id === 'string' && item.id) toolById.set(item.id, tool);
       }
       const callRef =
         typeof item.call_id === 'string' && item.call_id
@@ -3051,7 +3103,8 @@ export function applyOpenAIResponsesTextHygiene(
       continue;
     }
     if (item.type !== 'function_call_output' && item.type !== 'custom_tool_call_output') continue;
-    const toolName = typeof item.call_id === 'string' ? toolNameById.get(item.call_id) : undefined;
+    const tool = typeof item.call_id === 'string' ? toolById.get(item.call_id) : undefined;
+    const toolName = tool?.name;
     const baseRef = typeof item.call_id === 'string' && item.call_id ? item.call_id : `out_${iIdx}`;
     if (typeof item.output === 'string') {
       toolSlots.push({
@@ -3065,6 +3118,11 @@ export function applyOpenAIResponsesTextHygiene(
         },
       });
     } else if (Array.isArray(item.output)) {
+      // Codex sends timing in its own part. Never match a prefix inside the payload.
+      const header = tool?.exec && item.type === 'custom_tool_call_output' && item.output.length > 1 &&
+        item.output[0]?.text?.length < 64 && item.output.every(p => p?.type === 'input_text' && typeof p.text === 'string')
+        ? /^(Script (?:completed|failed))\nWall time (\d+(?:\.\d+)?) seconds\nOutput:\n$/.exec(item.output[0].text)
+        : null;
       for (let pIdx = 0; pIdx < item.output.length; pIdx++) {
         const rawPart = item.output[pIdx];
         if (!rawPart || typeof rawPart !== 'object') continue;
@@ -3075,6 +3133,8 @@ export function applyOpenAIResponsesTextHygiene(
         }
         if (typeof part.text === 'string' && (part.type === 'input_text' || part.type === 'text' || part.type === 'output_text')) {
           toolSlots.push({
+            ...(header && pIdx === 0 ? { execHeader: header[1] + ' (' + header[2] + 's)\n' } : {}),
+            ...(header && pIdx > 0 && tool?.search ? { searchOutput: true } : {}),
             msgIndex: iIdx,
             blockIndex: pIdx,
             refId: `${baseRef}#${pIdx}`,
@@ -3088,13 +3148,17 @@ export function applyOpenAIResponsesTextHygiene(
       }
     }
   }
+  const forwardedCount = opts?.immutablePrefixHygiene && opts.sessionKey && toolSlots.length
+    ? forwardedResponsesCount(req, opts.sessionKey, opts.threadKey)
+    : undefined;
+  const explicitBreakpoint = req.prompt_cache_breakpoint != null && req.prompt_cache_breakpoint !== false;
   if (
     items.length > 0 &&
-    ((typeof req.prompt_cache_retention === 'string' && req.prompt_cache_retention.length > 0) ||
-      (req.prompt_cache_breakpoint !== undefined && req.prompt_cache_breakpoint !== null && req.prompt_cache_breakpoint !== false))
+    (explicitBreakpoint || (typeof req.prompt_cache_retention === 'string' && req.prompt_cache_retention.length > 0))
   ) {
+    // Retention sets a TTL. Only a client breakpoint can cover a proven new suffix.
     cacheBreakpoints.push({
-      msgIndex: items.length - 1,
+      msgIndex: (explicitBreakpoint ? items.length : forwardedCount ?? items.length) - 1,
       blockIndex: Number.MAX_SAFE_INTEGER,
       ttlSec: defaultRetentionTtl,
     });
@@ -3116,6 +3180,7 @@ export function applyOpenAIResponsesTextHygiene(
     userSlots,
     seedBlocks,
     totalMessages: items.length,
+    forwardedCount,
     msgTotalTokens,
     cacheBreakpoints,
     rawReq: req,

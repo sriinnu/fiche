@@ -1,5 +1,18 @@
 import { requirePriceRates, resolvePriceRates, type PriceContext } from './pricing.js';
 import type { PrefixAttribution } from './prefix-attribution.js';
+import type { HygieneOutcome } from './outcome.js';
+
+// Text-only records can carry a measured delta with compressed=false.
+// Discard counters from an attempt that ultimately passed through unchanged.
+export function countsOpenAITextDelta(
+  compressed: boolean | undefined,
+  reason: string | undefined,
+  outcome: HygieneOutcome | undefined,
+  cohort: 'treatment' | 'holdout' | undefined,
+): boolean {
+  if (cohort === 'holdout' || (outcome && outcome !== 'changed' && outcome !== 'hydrated_only')) return false;
+  return compressed || !reason || reason === 'text_hygiene' || reason === 'mmu_hydrate';
+}
 
 /** Cached-input ÷ uncached-input list-price ratio for the model serving this
  *  request. The ratio is a PROFILE field (`cacheReadRate`), so a new family is
@@ -173,7 +186,7 @@ export function computeOpenAISessionBaselineInputEff(args: {
   ttlSec?: number;
   model?: string;
   warmth?: { warm: boolean; selfBusted: boolean; prevPrefixTokens: number };
-}): number {
+}, ctx?: PriceContext): number {
   const {
     inputTokens,
     cachedTokens,
@@ -188,7 +201,7 @@ export function computeOpenAISessionBaselineInputEff(args: {
     model,
     warmth,
   } = args;
-  const priceCtx: PriceContext = { promptTokens: inputTokens, ...(ttlSec !== undefined ? { ttlSec } : {}) };
+  const priceCtx: PriceContext = { ...ctx, promptTokens: inputTokens, ...(ttlSec !== undefined ? { ttlSec } : {}) };
   const actual = computeOpenAIActualInputEff(inputTokens, cachedTokens, model, cacheWriteTokens, priceCtx);
   const imagedDelta =
     imageTokens > 0 && baselineImagedTokens > 0

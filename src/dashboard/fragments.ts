@@ -23,14 +23,15 @@ export function escapeHtml(s: string | null | undefined): string {
 }
 
 function numFmt(n: number | null | undefined): string {
-  const v = Math.round(Number(n) || 0);
-  return v.toLocaleString('en-US');
+  return (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: 4 });
 }
 
 function fmtSignedUsd(v: number | null | undefined, decimals = 2): string {
   const n = Number(v);
   if (!Number.isFinite(n) || n === 0) return `$${(0).toFixed(decimals)}`;
-  return n < 0 ? `-$${Math.abs(n).toFixed(decimals)}` : `$${n.toFixed(decimals)}`;
+  const amount = Math.abs(n);
+  const digits = amount < 0.001 ? 6 : amount < 0.01 ? 4 : decimals;
+  return `${n < 0 ? '-' : ''}$${amount.toFixed(digits)}`;
 }
 
 /** "12.3k" / "1.2M" compact formatter for headline numbers. */
@@ -39,7 +40,7 @@ function kFmt(n: number | null | undefined): string {
   const a = Math.abs(v);
   if (a >= 1_000_000) return (v / 1_000_000).toFixed(a >= 10_000_000 ? 0 : 1) + 'M';
   if (a >= 1000) return (v / 1000).toFixed(a >= 100_000 ? 0 : 1) + 'k';
-  return String(Math.round(v));
+  return numFmt(v);
 }
 
 function formatDuration(s: number): string {
@@ -275,18 +276,25 @@ export function renderPluginsFragment(
 
 // ---- session hero --------------------------------------------------------
 
-// Must stay in lockstep with ASSUMED_INPUT_USD_PER_MTOK in src/dashboard.ts.
-const INPUT_USD_PER_MTOK = 10.0;
-void INPUT_USD_PER_MTOK; // suppress unused-var; renderHeaderFragment uses the server's pricing block.
+function rawTokenDetail(raw: number): string {
+  const count = Math.abs(raw);
+  return `${kFmt(count)} raw token${count === 1 ? '' : 's'} ${raw < 0 ? 'added' : 'removed'}`;
+}
 
-// Lifetime hero. Reads the SAME cumulative weighted totals as the header strip
-// (serveStats), so the headline and the "$ saved" tiles can never disagree, and
-// the number stops swinging on tiny per-session samples. Cache-weighted on
-// purpose ("lifeweight"): it answers "did inkling move my real, cache-discounted
-// bill since this proxy started", not a raw token count.
 export function renderSessionSummaryFragment(s: StatsPayload): string {
   const measured = s.compressed_requests ?? 0;
   if (measured <= 0) {
+    if (s.requests > 0) {
+      const paused = s.compression_enabled === false;
+      const status = paused ? 'Compression paused' : 'No savings yet';
+      const hint = paused
+        ? 'Resume compression to process new requests.'
+        : 'The proxy is receiving traffic. Check recent requests to see which inputs passed through unchanged.';
+      return (
+        `<div class="hero hero-empty"><div class="hero-eyebrow">${numFmt(s.requests)} request${s.requests === 1 ? '' : 's'}</div>` +
+        `<div class="hero-headline">${status}</div><div class="hero-sub">${hint}</div></div>`
+      );
+    }
     return (
       `<div class="hero hero-empty">` +
       `<div class="hero-eyebrow">Since start</div>` +
@@ -295,18 +303,15 @@ export function renderSessionSummaryFragment(s: StatsPayload): string {
       `</div>`
     );
   }
-  // Cache-aware reduction — same basis as the Details panel + Saved column.
-  // Raw count_tokens would over-claim: most of the text baseline would have been
-  // cheap cache-reads (~0.1×), not full-price tokens. Weighting both sides at their
-  // real cache rate is the only comparison that can't contradict the Saved column.
-  // Input-only: inkling never touches output, so lumping it in just dampened the %.
+  // Use the same cache-weighted pair as the savings tiles. Output is never compressed.
   const baselineW = s.baseline_input_weighted ?? 0; // same context as text, cache-aware
   const actualW = s.actual_input_weighted ?? 0; // what we actually sent, cache-aware
   const outMult = s.pricing_assumptions?.output_multiplier || 5;
   const rawOutput = (s.output_weighted ?? 0) / outMult; // reply — never compressed
   const inputPct = baselineW > 0 ? (1 - actualW / baselineW) * 100 : 0;
   const positive = inputPct >= 0;
-  const bigNum = `${Math.abs(inputPct).toFixed(0)}%`;
+  const pct = Math.abs(inputPct);
+  const bigNum = pct > 0 && pct < 0.1 ? '&lt;0.1%' : `${pct.toFixed(pct > 0 && pct < 1 ? 1 : 0)}%`;
   const word = positive ? 'fewer tokens' : 'more tokens';
   const imaged = s.imaged_requests ?? 0;
   const textComp = s.text_compressed_requests ?? 0;
@@ -318,23 +323,21 @@ export function renderSessionSummaryFragment(s: StatsPayload): string {
         : `${numFmt(measured)} request${measured === 1 ? '' : 's'} imaged`;
   const todayStr =
     s.today && s.today.requests > 0
-      ? ` · Today: ${s.today.saved_tokens >= 0 ? '-' : '+'}${kFmt(Math.abs(s.today.saved_tokens))} wtd${s.today.saved_usd > 0 ? ` ($${s.today.saved_usd.toFixed(2)})` : ''}`
+      ? ` · Today ${kFmt(s.today.saved_tokens)} weighted${s.today.saved_usd ? ` (${fmtSignedUsd(s.today.saved_usd)})` : ''}`
       : '';
-  const rawSavedNote =
-    (s.raw_saved_tokens ?? 0) > 0 ? `${kFmt(s.raw_saved_tokens)} raw tokens stripped · ` : '';
+  const rawSavedNote = s.raw_saved_tokens ? rawTokenDetail(s.raw_saved_tokens) + ' · ' : '';
 
   return (
     `<div class="hero${positive ? '' : ' hero-neg'}">` +
     `<div class="hero-eyebrow">Lifetime · ${modeSummary}${todayStr}</div>` +
     `<div class="hero-headline"><span class="hero-num">${bigNum}</span> ${word}</div>` +
     `<div class="hero-sub">` +
-    `<strong>${kFmt(actualW)}</strong> provider-accounted input tokens vs <strong>${kFmt(baselineW)}</strong> if this same context ` +
-    `stayed plain text. Your latest messages and model output are never compressed.` +
+    `<strong>${numFmt(actualW)}</strong> cache-weighted input tokens vs <strong>${numFmt(baselineW)}</strong> ` +
+    `before compression on the same requests.` +
     `</div>` +
     `<div class="hero-meta">` +
     rawSavedNote +
-    `Provider-token basis; cache discounts applied where measurable · ` +
-    `output untouched (${kFmt(rawOutput)}) · no $ assumptions` +
+    `output unchanged (${kFmt(rawOutput)} tokens)` +
     `</div>` +
     `</div>`
   );
@@ -373,25 +376,21 @@ function statTile(
 
 export function renderHeaderFragment(s: StatsPayload, port: number): string {
   const pa = s.pricing_assumptions;
-  const unpricedImaged = Math.max(
-    0,
-    (s.compressed_requests ?? 0) - (s.compressed_paid_requests ?? 0),
-  );
-  const onlyUnpriced = unpricedImaged > 0 && (s.compressed_paid_requests ?? 0) === 0;
-
-  // Compare the same imaged requests on both sides. Passthrough requests are
-  // generally smaller because the profitability gate selected them, so their
-  // average is not a valid "without inkling" counterfactual.
+  const priced = s.compressed_paid_requests ?? 0;
+  const unpriced = Math.max(0, (s.compressed_requests ?? 0) - priced);
+  const onlyUnpriced = unpriced > 0 && priced === 0;
   const cAvg = s.compressed_avg_usd_per_request ?? 0;
-  const paidImaged = s.compressed_paid_requests ?? 0;
-  const withoutAvg = paidImaged > 0 ? cAvg + (s.saved_usd ?? 0) / paidImaged : 0;
-  const costTile = paidImaged > 0
+  const withoutAvg = priced > 0 ? cAvg + (s.saved_usd ?? 0) / priced : 0;
+  const precision = cAvg !== withoutAvg && Math.abs(cAvg - withoutAvg) < 0.0001 ? 6 : 4;
+  const currentCost = '$' + cAvg.toFixed(precision);
+  const previousCost = '$' + withoutAvg.toFixed(precision);
+  const costTile = priced > 0
     ? statTile(
         'Cost per request',
-        `$${cAvg.toFixed(4)}`,
-        `vs $${withoutAvg.toFixed(4)} without fiche`,
+        currentCost,
+        'vs ' + previousCost + ' without fiche',
         cAvg <= withoutAvg ? 'pos' : 'neg',
-        'Average cost of paid imaged requests versus the cache-aware text counterfactual for those same requests. Unmeasured requests are assigned zero savings.',
+        'Average cost with compression and estimated cost without it, for the same priced requests.',
       )
     : onlyUnpriced
       ? statTile(
@@ -404,25 +403,25 @@ export function renderHeaderFragment(s: StatsPayload, port: number): string {
       : statTile(
         'Cost per request',
         'collecting…',
-        'waiting for a paid imaged request',
+        'waiting for a priced, compressed request',
         'muted-val',
-        'The comparison appears after an imaged request returns provider usage.',
+        'The comparison appears after a compressed request returns provider usage.',
       );
 
   const savedUsdTile = onlyUnpriced
     ? statTile(
-        'Estimated saved',
+        'Estimated savings',
         '—',
         'provider pricing not configured',
         'muted-val',
         'Token savings are shown separately. Dollar estimates require provider-specific pricing and are not inferred from Claude rates.',
       )
     : statTile(
-        'Estimated saved',
-        `$${(s.saved_usd ?? 0).toFixed(2)}`,
-        unpricedImaged > 0
-          ? `${numFmt(unpricedImaged)} provider-priced request${unpricedImaged === 1 ? '' : 's'} excluded`
-          : `at $${pa.input_per_mtok}/M base input price`,
+        'Estimated savings',
+        fmtSignedUsd(s.saved_usd),
+        unpriced > 0
+          ? `${numFmt(unpriced)} unpriced request${unpriced === 1 ? '' : 's'} excluded`
+          : pa.price_mode === 'kosha' ? 'model-specific input and cache rates' : `at $${pa.input_per_mtok}/M base input price`,
         '',
         'Cache-aware estimate for requests covered by the configured pricing assumptions. Other providers remain excluded.',
       );
@@ -434,18 +433,18 @@ export function renderHeaderFragment(s: StatsPayload, port: number): string {
       ? `${numFmt(imagedCount)} imaged · ${numFmt(textCompCount)} text-compacted`
       : textCompCount > 0
         ? `${numFmt(textCompCount)} text-compacted`
-        : `${numFmt(s.compressed_requests)} turned into images`;
+        : numFmt(s.compressed_requests) + (imagedCount > 0 ? ' imaged' : ' compressed');
 
   const strip =
     `<div class="strip">` +
     statTile('Requests', numFmt(s.requests), requestsSub) +
     statTile(
-      'Input tokens saved',
+      'Weighted tokens saved',
       numFmt(s.saved_input_tokens),
-      'vs sending the same context as text',
-      'pos',
-       'Bulky context sent as compact images instead of text. Uses provider-reported input tokens and a measured or model-profile text counterfactual; recent turns and output stay text.',
-     ) +
+      rawTokenDetail(s.raw_saved_tokens ?? 0),
+      s.saved_input_tokens < 0 ? 'neg' : 'pos',
+      'Raw tokens are the estimated change in input length. The cache-weighted count reflects the lower price of cached tokens.',
+    ) +
     savedUsdTile +
     costTile +
     `</div>`;
@@ -453,10 +452,10 @@ export function renderHeaderFragment(s: StatsPayload, port: number): string {
   // math drawer
   const savedMath =
     `<div><span class="k">formula:</span> <span class="v">saved = baseline − actual</span></div>` +
-    `<div><span class="k">weights:</span> <span class="v">input×1.0, cache_write_5m×1.25, cache_write_1h×2.0, cache_read×0.10</span></div>` +
+    `<div><span class="k">weights:</span> <span class="v">Uncached input counts at full price. Cache rates vary by model.</span></div>` +
     `<div class="sp"></div>` +
     mathRow('baseline', s.baseline_input_weighted, '(cache-aware: cacheable×weight + cold_tail)') +
-    mathRow('actual', s.actual_input_weighted, '(input + cc_5m×1.25 + cc_1h×2.0 + cr×0.10)') +
+    mathRow('actual', s.actual_input_weighted, '(uncached input + weighted cache reads and writes)') +
     mathRow('saved', s.saved_input_tokens, `<span class="op">=</span> baseline − actual`) +
     `<span class="src">output excluded — identical with/without compression</span>`;
 
@@ -464,20 +463,20 @@ export function renderHeaderFragment(s: StatsPayload, port: number): string {
     ? `<div><span class="v">Unavailable for this provider.</span></div>` +
       `<span class="src">Token savings are still reported; Claude pricing is not applied across providers.</span>`
     :
-    `<div><span class="k">formula:</span> <span class="v">$ saved = saved_tokens × $${pa.input_per_mtok}/Mtok</span></div>` +
+    `<div><span class="k">formula:</span> <span class="v">${pa.price_mode === 'kosha' ? 'Sum of savings at each request’s input price' : `$ saved = saved_tokens × $${pa.input_per_mtok}/Mtok`}</span></div>` +
     `<div class="sp"></div>` +
     mathRow('saved_tokens', s.saved_input_tokens, '(cache-aware, input-side)') +
-    mathRow('saved_usd', `$${(s.saved_usd || 0).toFixed(4)} `, `<span class="op">=</span> saved_tokens × input_rate / 1e6`) +
-    `<span class="src">source: ${escapeHtml(pa.source || 'docs.anthropic.com pricing')}</span>`;
+    mathRow('saved_usd', fmtSignedUsd(s.saved_usd, 4), 'cache-aware input-side total') +
+    `<span class="src">source: ${pa.price_mode === 'kosha' ? 'Kosha' : escapeHtml(pa.source || 'docs.anthropic.com pricing')}</span>`;
 
   const costPerRequestMath =
-    `<div><span class="k">formula:</span> <span class="v">without_fiche = actual_imaged + measured_savings</span></div>` +
-    `<div><span class="k">why:</span> <span class="v">both averages cover the same paid imaged requests. Passthrough requests are not used because the profitability gate selects a different, generally smaller population.</span></div>` +
-    `<div class="sp"></div>` +
-    mathRow(`actual imaged (n=${paidImaged})`, `$${(s.compressed_actual_usd || 0).toFixed(4)}`, `total · avg $${cAvg.toFixed(4)}/req`) +
-    mathRow('measured savings', `$${(s.saved_usd || 0).toFixed(4)}`, 'cache-aware input-side total') +
-    mathRow('without fiche', `$${withoutAvg.toFixed(4)}/req`, '<span class="op">=</span> (actual imaged + measured savings) / n') +
-    `<span class="src">unmeasured imaged rows remain in n and actual cost, with zero assumed savings</span>`;
+    '<div><span class="k">formula</span> <span class="v">without_fiche = actual + estimated_savings</span></div>' +
+    '<div><span class="k">scope</span> <span class="v">Both averages cover the same priced requests with compression.</span></div>' +
+    '<div class="sp"></div>' +
+    mathRow('actual (n=' + priced + ')', fmtSignedUsd(s.compressed_actual_usd, 4), 'total · avg ' + currentCost + '/req') +
+    mathRow('estimated savings', fmtSignedUsd(s.saved_usd, 4), 'cache-aware input-side total') +
+    mathRow('without fiche', previousCost + '/req', '<span class="op">=</span> (actual + estimated savings) / n') +
+    '<span class="src">Unmeasured requests count toward actual cost with zero assumed savings.</span>';
 
   const pctMath =
     `<div><span class="k">formula:</span> <span class="v">share_of_spend = saved / (all_baseline_equivalent + all_output × ${pa.output_multiplier})</span></div>` +
@@ -486,7 +485,7 @@ export function renderHeaderFragment(s: StatsPayload, port: number): string {
     mathRow('saved', s.saved_input_tokens, '(measured-rows numerator; cache-aware)') +
     mathRow('all_baseline_equivalent', s.all_baseline_equivalent_weighted, '(every paid request; baseline on measured + actual on the rest)') +
     mathRow(`all_output × ${pa.output_multiplier}`, s.all_output_weighted, '(every paid request)') +
-    mathRow('share_of_spend', (s.saved_pct_of_all_spend || 0).toFixed(1) + '%', `<span class="op">=</span> saved / counterfactual_total × 100`) +
+    mathRow('share_of_spend', numFmt(s.saved_pct_of_all_spend) + '%', `<span class="op">=</span> saved / counterfactual_total × 100`) +
     mathRow('all_usage_requests', s.all_usage_requests, '(denominator request count — compressed + passthrough + probe-failed)') +
     `<span class="src">measured numerator, all-rows counterfactual denominator — bounded at 100%</span>`;
 
@@ -887,12 +886,12 @@ export function renderAnalyticsFragment(s: StatsPayload): string {
     `<div class="analytics-kpis">` +
     `<div class="akpi">` +
     `<div class="akpi-lbl">Today</div>` +
-    `<div class="akpi-val">${today ? `${kFmt(today.saved_tokens)} <span class="akpi-unit">wtd</span>` : '0 <span class="akpi-unit">wtd</span>'}</div>` +
+    `<div class="akpi-val">${kFmt(today?.saved_tokens)} <span class="akpi-unit">weighted</span></div>` +
     `<div class="akpi-sub">${hasToday && today ? `${kFmt(today.raw_saved_tokens)} raw · ${fmtSignedUsd(today.saved_usd)} · ${numFmt(today.requests)} req` : 'no requests today yet'}</div>` +
     `</div>` +
     `<div class="akpi">` +
     `<div class="akpi-lbl">Lifetime</div>` +
-    `<div class="akpi-val">${kFmt(s.saved_input_tokens)} <span class="akpi-unit">wtd</span></div>` +
+    `<div class="akpi-val">${kFmt(s.saved_input_tokens)} <span class="akpi-unit">weighted</span></div>` +
     `<div class="akpi-sub">${kFmt(rawSaved)} raw · ${fmtSignedUsd(s.saved_usd ?? 0)} · ${numFmt(imagedCount)} img / ${numFmt(textCount)} txt</div>` +
     `</div>` +
     `</div>`;
@@ -932,7 +931,7 @@ export function renderAnalyticsFragment(s: StatsPayload): string {
         const barH = v > 0 ? Math.max(3, (v / maxVal) * plotH) : 2;
         const x = padL + i * slotW + (slotW - barW) / 2;
         const y = padT + plotH - barH;
-        const tip = `${d.date}: ${kFmt(d.saved_tokens)} wtd · ${kFmt(d.raw_saved_tokens)} raw · ${fmtSignedUsd(d.saved_usd)} · ${d.requests} req${d.is_today ? ' (Live today)' : ''}`;
+        const tip = `${d.date}: ${kFmt(d.saved_tokens)} weighted · ${kFmt(d.raw_saved_tokens)} raw · ${fmtSignedUsd(d.saved_usd)} · ${d.requests} req${d.is_today ? ' (Live today)' : ''}`;
         const fill = v > 0 ? 'var(--good)' : 'var(--border-strong)';
         const extra = d.is_today
           ? ` opacity="0.58" stroke="var(--good)" stroke-dasharray="3 2" stroke-width="1.2"`
@@ -999,7 +998,7 @@ export function renderAnalyticsFragment(s: StatsPayload): string {
             const pctW = m.saved_tokens > 0 ? Math.max(2, (m.saved_tokens / maxModelTok) * 100) : 0;
             const fill = pctW > 0 ? `<div class="bar-fill" style="width:${pctW.toFixed(1)}%"></div>` : '';
             const modeDetail = `${numFmt(m.requests)} req · ${numFmt(m.imaged)} img · ${numFmt(m.text_compressed)} txt`;
-            const valLabel = `${kFmt(m.saved_tokens)} wtd · ${kFmt(m.raw_saved_tokens)} raw · ${fmtSignedUsd(m.saved_usd)}`;
+            const valLabel = `${kFmt(m.saved_tokens)} weighted · ${kFmt(m.raw_saved_tokens)} raw · ${fmtSignedUsd(m.saved_usd)}`;
             const valCls = m.saved_tokens < 0 ? 'mbar-val neg' : m.saved_tokens === 0 ? 'mbar-val muted' : 'mbar-val';
             return (
               `<div class="mbar-row">` +
@@ -1463,7 +1462,7 @@ const CSS = `
   .analytics-wrap[data-metric="usd"] .daily-svg-tokens { display: none; }
   .mbar-row { display: flex; flex-direction: column; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
   .mbar-row:last-child { border-bottom: none; padding-bottom: 0; }
-  .mbar-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; font-size: 12px; }
+  .mbar-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: baseline; font-size: 12px; }
   .mbar-name { font-family: var(--mono); font-size: 11.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mbar-val { font-variant-numeric: tabular-nums; color: var(--good); font-weight: 600; font-size: 11.5px; white-space: nowrap; }
   .mbar-val.neg { color: var(--bad, #b42318); }

@@ -357,12 +357,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let savedPct = stats?.savedPct ?? 0
             let savedUsd = stats?.savedUsd ?? 0
 
-            guard compressed > 0 || abs(savedTokens) >= 0.5 else {
+            guard compressed > 0 || savedTokens != 0 else {
                 return ("fiche", "Fiche active, no compressed turns yet")
             }
 
             let unpricedAll = stats?.allRequestsUnpriced ?? false
-            let isOverhead = savedTokens < -0.5 || savedUsd < 0
+            let isOverhead = savedTokens < 0 || savedUsd < 0
             let usdStr: String = {
                 if unpricedAll {
                     return "unpriced"
@@ -375,7 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let summary: String
             if abs(savedPct) >= 0.5 {
                 summary = "\(Fmt.signedPctDelta(savedPct)) · \(usdStr)"
-            } else if abs(savedTokens) >= 0.5 {
+            } else if savedTokens != 0 {
                 summary = "\(Fmt.signedTokenDelta(savedTokens)) · \(usdStr)"
             } else {
                 summary = "\(compressed) req · \(usdStr)"

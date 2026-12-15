@@ -413,6 +413,10 @@ describe('P0/P1/P2 Pre-Ship Audit Regressions & Novel Algorithms', () => {
 
     // 6. Proxy 409 duplicate rejection still passes clean status & body
     let resolveUpstream!: (r: Response) => void;
+    let markStarted!: () => void;
+    const upstreamStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
     const proxy = createProxy({
       upstream: 'https://api.anthropic.com',
       port: 0,
@@ -423,6 +427,7 @@ describe('P0/P1/P2 Pre-Ship Audit Regressions & Novel Algorithms', () => {
         }
         return new Promise<Response>((r) => {
           resolveUpstream = r;
+          markStarted();
         });
       }) as typeof fetch,
     });
@@ -433,7 +438,7 @@ describe('P0/P1/P2 Pre-Ship Audit Regressions & Novel Algorithms', () => {
         body: JSON.stringify({ model: 'claude-opus-5-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }),
       });
     const p1 = proxy(mkReq());
-    await new Promise((r) => setTimeout(r, 20));
+    await upstreamStarted;
     const r2 = await proxy(mkReq());
     expect(r2.status).toBe(409);
     resolveUpstream(new Response(JSON.stringify({ id: 'msg_1', type: 'message', content: [] }), { status: 200 }));
