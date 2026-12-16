@@ -4,6 +4,12 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.5
+
+- Fiche excludes turns with missing input usage from savings. For sessions with partial coverage, the turn report shows how many turns have input usage data. FicheBar distinguishes raw tokens removed from estimated savings after cache discounts.
+- Long Codex sessions can keep trimming new command timing headers beyond 1,024 entries. The proxy preserves earlier rewrites and reports when it reaches the limit.
+- Fiche keeps every search hit when grouping repeated paths costs no more tokens than pruning the results.
+
 ## 0.21.4
 
 - Fiche now trims eligible Codex command output on GPT-6.3 Astra even when developer messages follow the result. The cached prefix stays unchanged.
