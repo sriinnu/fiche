@@ -111,8 +111,12 @@ const PERSIST_DEBOUNCE_MS = 250;
 
 /** Maximum sealed epoch keys retained per session (head-retaining cap so epoch_0 is never evicted). */
 const SEALED_EPOCH_KEYS_MAX = 512;
-// A timing part on every exec must never displace a payload rewrite.
-const STAGE2_LIMITS = { sealedStage2SlotKeys: SEALED_EPOCH_KEYS_MAX, sealedExecHeaders: 1024 };
+// Every session keeps its original allowance. Busy Codex sessions can share
+// another ~1.2 MiB of serialized fingerprints without evicting earlier rewrites.
+const EXEC_HEADER_RESERVE = 1024;
+const EXEC_HEADER_POOL = 64 * 1024;
+const EXEC_HEADER_KEY = /^[0-9a-f]{16}$/;
+const STAGE2_LIMITS = { sealedStage2SlotKeys: SEALED_EPOCH_KEYS_MAX, sealedExecHeaders: 16 * 1024 };
 type Stage2SealField = keyof typeof STAGE2_LIMITS;
 const STAGE2_FIELDS = Object.keys(STAGE2_LIMITS) as Stage2SealField[];
 
@@ -210,6 +214,11 @@ export interface PrefixLedgerEntry {
 export const PREFIX_LEDGER_THREADS_MAX = 4;
 
 const sessions = new Map<string, SessionRecord>();
+let pooledHeaders = 0;
+
+function pooledCount(rec: SessionRecord): number {
+  return Math.max(0, (rec.sealedExecHeaders?.size ?? 0) - EXEC_HEADER_RESERVE);
+}
 
 function touch(key: string): SessionRecord {
   const existing = sessions.get(key);
@@ -226,9 +235,10 @@ function touch(key: string): SessionRecord {
 
 function evictToCapacity(): void {
   while (sessions.size > maxSessions) {
-    const oldest = sessions.keys().next().value;
-    if (oldest === undefined) break;
-    sessions.delete(oldest);
+    const oldest = sessions.entries().next().value;
+    if (!oldest) break;
+    pooledHeaders -= pooledCount(oldest[1]);
+    sessions.delete(oldest[0]);
   }
 }
 
@@ -319,6 +329,7 @@ export function restoreSessionState(text: string | undefined, nowMs: number = Da
     const rec = validRecord(entry, nowMs);
     if (!rec || sessions.has(entry.key)) continue;
     sessions.set(entry.key, rec);
+    pooledHeaders += pooledCount(rec);
     restored++;
   }
   evictToCapacity();
@@ -335,12 +346,12 @@ function isBool(v: unknown): v is boolean {
   return typeof v === 'boolean';
 }
 
-function sanitizeStringArray(raw: unknown, maxLen: number, keepTail: boolean): string[] | undefined {
+function sanitizeStringArray(raw: unknown, maxLen: number, keepTail: boolean, pattern?: RegExp): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const deduped: string[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    if (typeof item !== 'string' || item === '') continue;
+    if (typeof item !== 'string' || item === '' || (pattern && !pattern.test(item))) continue;
     if (keepTail) {
       if (seen.has(item)) {
         const idx = deduped.indexOf(item);
@@ -458,7 +469,11 @@ function validRecord(entry: unknown, nowMs: number): SessionRecord | undefined {
   const sealed = sanitizeStringArray(e.sealedEpochKeys, SEALED_EPOCH_KEYS_MAX, false);
   if (sealed) rec.sealedEpochKeys = sealed;
   for (const field of STAGE2_FIELDS) {
-    const keys = sanitizeStringArray(e[field], STAGE2_LIMITS[field], false);
+    const header = field === 'sealedExecHeaders';
+    const limit = header
+      ? Math.min(STAGE2_LIMITS[field], EXEC_HEADER_RESERVE + EXEC_HEADER_POOL - pooledHeaders)
+      : STAGE2_LIMITS[field];
+    const keys = sanitizeStringArray(e[field], limit, false, header ? EXEC_HEADER_KEY : undefined);
     if (keys) rec[field] = new Set(keys);
   }
   const skills = sanitizeStringArray(e.pinnedSkills, PINNED_SKILLS_MAX, false);
@@ -842,11 +857,16 @@ export function recordStage2SealKey(
   field: Stage2SealField = 'sealedStage2SlotKeys',
 ): boolean {
   if (!sessionKey || !slotKey) return false;
+  if (field === 'sealedExecHeaders' && !EXEC_HEADER_KEY.test(slotKey)) return false;
   const rec = touch(sessionKey);
   if (rec.lastSeenMs <= 0) rec.lastSeenMs = Date.now();
   const keys = rec[field] ??= new Set<string>();
   if (keys.has(slotKey)) return true;
   if (keys.size >= STAGE2_LIMITS[field]) return false;
+  if (field === 'sealedExecHeaders' && keys.size >= EXEC_HEADER_RESERVE) {
+    if (pooledHeaders >= EXEC_HEADER_POOL) return false;
+    pooledHeaders++;
+  }
   keys.add(slotKey);
   scheduleSave();
   return true;
@@ -1394,8 +1414,9 @@ export function priorResponsesInput(
   const rec = sessions.get(sessionKey);
   const prior = rec?.prefixLedger?.get(threadKey);
   if (prior) return prior.wire === 'openai_responses' ? prior.inbound : undefined;
-  // Older daemons recorded payload rewrites but never touched exec headers.
-  if (rec?.sealedStage2SlotKeys?.size && !rec.sealedExecHeaders?.size) return 'unverified';
+  // After restart the last output may have passed through at an older limit.
+  // Replay known rewrites, but wait for a verified append before adding any.
+  if (rec?.sealedStage2SlotKeys?.size || rec?.sealedExecHeaders?.size) return 'unverified';
 }
 
 /**
@@ -1429,6 +1450,7 @@ export function exchangePrefixLedgerEntry(
 /** Test seam: drop all session state and any pending save. The store stays attached. */
 export function resetSessionState(): void {
   sessions.clear();
+  pooledHeaders = 0;
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = undefined;

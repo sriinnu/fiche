@@ -10,13 +10,16 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  configureMaxSessions,
   configureSessionStateStore,
   flushSessionState,
+  getMaxSessions,
   markCacheDead,
   noteCacheOutcome,
   noteHistoryRequest,
   peekSessionState,
   recordFreezeStep,
+  recordStage2SealKey,
   resetSessionState,
   restoreSessionState,
   serializeSessionState,
@@ -62,6 +65,39 @@ afterEach(() => {
 });
 
 describe('restart round-trip', () => {
+  it('keeps reserved exec slots across restarts and returns shared slots on eviction', () => {
+    const limit = getMaxSessions();
+    const seal = (session: string, n: number) =>
+      recordStage2SealKey(session, n.toString(16).padStart(16, '0'), 'sealedExecHeaders');
+    const fill = (session: string, n: number) => {
+      for (let i = 0; i < n; i++) {
+        if (!seal(session, i)) throw new Error(`unexpected limit at ${i}`);
+      }
+    };
+    try {
+      configureMaxSessions(64);
+      // 4 × (16,384 − 1,024) + (5,120 − 1,024) consumes the shared 65,536.
+      for (let i = 0; i < 4; i++) fill(`long-${i}`, 16384);
+      fill('busy', 5120);
+      expect(seal('busy', 5120)).toBe(false);
+      const saved = serializeSessionState();
+      resetSessionState();
+      expect(restoreSessionState(saved)).toBe(5);
+      expect(peekSessionState('long-0')?.sealedExecHeaders).toHaveLength(16384);
+      expect(seal('busy', 5119)).toBe(true);
+      expect(seal('busy', 5120)).toBe(false);
+      fill('fresh', 1024);
+      expect(seal('fresh', 1024)).toBe(false);
+      expect(recordStage2SealKey('fresh', 'payload')).toBe(true);
+
+      for (let i = 0; i < 59; i++) recordFreezeStep(`other-${i}`, 320);
+      expect(peekSessionState('long-0')).toBeUndefined();
+      expect(seal('fresh', 1024)).toBe(true);
+    } finally {
+      configureMaxSessions(limit);
+    }
+  });
+
   it('restores the freeze-step floor and server-observed liveness', () => {
     const disk = memoryStore();
     configureSessionStateStore(disk, T0);
@@ -168,6 +204,19 @@ describe('write-through', () => {
 });
 
 describe('restore hygiene', () => {
+  it('only persists fixed-size exec fingerprints, including on restore', () => {
+    const key = '0123456789abcdef';
+    const invalid = 'raw tool output';
+    expect(recordStage2SealKey('s', invalid, 'sealedExecHeaders')).toBe(false);
+    const row = {
+      key: 's', lastSeenMs: T0, freezeStep: 320, cacheDead: false,
+      sealedExecHeaders: [invalid, key, '0123456789abcdeg', key, null],
+    };
+    expect(restoreSessionState(JSON.stringify({ format: 1, sessions: [row] }))).toBe(1);
+    expect(peekSessionState('s')?.sealedExecHeaders).toEqual([key]);
+    expect(serializeSessionState()).not.toContain(invalid);
+  });
+
   it('drops records idle for more than 24 h, keeps the rest', () => {
     const day = 24 * 3_600_000;
     const text = JSON.stringify({
