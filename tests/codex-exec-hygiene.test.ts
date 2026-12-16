@@ -33,6 +33,37 @@ async function transform(input: unknown[], options = {}, fields = {}) {
   return { sent: JSON.parse(new TextDecoder().decode(result.body)).input, info };
 }
 
+function codexProxy(fields: object) {
+  const model = 'gpt-6.3-astra';
+  const upstream: unknown[] = [];
+  const events: ProxyEvent[] = [];
+  const pending: Promise<unknown>[] = [];
+  const proxy = createProxy({
+    openAIUpstream: 'https://upstream.invalid',
+    transform: { imageCompress: false, textHygiene: 'on', immutablePrefixHygiene: true },
+    waitUntil: (p) => { pending.push(p); },
+    onRequest: (event) => { events.push(event); },
+    fetch: async (_url, init) => {
+      upstream.push((await new Response(init?.body).json()).input);
+      return Response.json({
+        model, output: [], usage: { input_tokens: 20000, input_tokens_details: { cached_tokens: 19800 } },
+      });
+    },
+  });
+  const send = async (input: unknown[]) => {
+    const res = await proxy(new Request('http://localhost/backend-api/codex/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-fiche-session-id': 'codex-thread' },
+      body: JSON.stringify({ model, reasoning: { effort: 'medium' }, input, ...fields }),
+    }));
+    expect(res.status).toBe(200);
+    await res.text();
+    await Promise.all(pending);
+    return Number(res.headers.get('x-fiche-saved-tokens'));
+  };
+  return { send, upstream, events };
+}
+
 afterEach(() => resetSessionState());
 
 describe('Astra Responses with multipart Codex tool results', () => {
@@ -69,6 +100,48 @@ describe('Astra Responses with multipart Codex tool results', () => {
     expect((await transform([task, call, result])).sent[2].output[1]).toEqual(text(payload));
   });
 
+  it.each([
+    ['packages/persistence/src/storage/log-handlers/task-status-adapter.ts', 64, 'lower'],
+    ['src/last-branch-cleanup-task-status.ts', 41, 'equal'],
+    ['src/core/log.ts', 64, 'higher'],
+  ] as const)('keeps all hits for %s when grouping costs less or ties', async (file, count, groupCost) => {
+    const hits = Array.from({ length: count }, (_, n) => (n * 3 + 2) + ':  let status = "   ' + n + '";  ');
+    const payload = hits.map(line => file + ':' + line).join('\n') + '\n';
+    const grouped = [file + ' (' + count + ' matches)', ...hits, ''].join('\n');
+    const [call, result] = runScript('large-search', payload);
+    const input = [task, { ...call, input: 'rg -n status packages' }, result];
+    const legacy = await transform([task, call, result]);
+    const pruned = legacy.sent[2].output[1].text;
+    expect(legacy.info.textHygieneStages).toContain('density_prune');
+    const before = serializeSessionState();
+    resetSessionState();
+
+    const { sent, info } = await transform(input);
+    const keepAll = groupCost !== 'higher';
+    const stage = keepAll ? 'search_hits' : 'density_prune';
+    expect(info.textHygieneStages).toContain(stage);
+    expect(sent[2].output[1].text).toBe(keepAll ? grouped : pruned);
+    const savings = (s: string) => estimateTokensSavedSourced(payload, s).tokens;
+    if (groupCost === 'equal') expect(savings(grouped)).toBe(savings(pruned));
+    else expect(savings(grouped) > savings(pruned)).toBe(keepAll);
+    const snapshot = serializeSessionState();
+    resetSessionState();
+    restoreSessionState(snapshot);
+    expect((await transform([...input, reminder])).sent.slice(0, 3)).toEqual(sent);
+
+    // Pre-upgrade seals used the call ID and payload, with no search policy marker.
+    resetSessionState();
+    restoreSessionState(before);
+    expect((await transform(input)).sent[2].output[1].text).toBe(pruned);
+
+    resetSessionState();
+    const proxy = codexProxy({ prompt_cache_retention: '24h' });
+    await proxy.send([task]);
+    expect(await proxy.send(input)).toBeGreaterThan(0);
+    expect(proxy.upstream[1]).toEqual(sent);
+    expect(proxy.events[1]?.info?.textHygieneStages).toContain(stage);
+  });
+
   it('leaves mixed, ambiguous and protected search output intact', async () => {
     const file = 'packages/core/src/worker.ts';
     const hits = [1, 2, 3].map(n => file + ':' + n + ':  let pass = true;');
@@ -102,33 +175,7 @@ describe('Astra Responses with multipart Codex tool results', () => {
   ] as const)(
     'compacts appended results before developer messages with %j and %i prior headers',
     async (fields, used) => {
-      const model = 'gpt-6.3-astra';
-      const upstream: unknown[] = [];
-      const events: ProxyEvent[] = [];
-      const pending: Promise<unknown>[] = [];
-      const proxy = createProxy({
-        openAIUpstream: 'https://upstream.invalid',
-        transform: { imageCompress: false, textHygiene: 'on', immutablePrefixHygiene: true },
-        waitUntil: (p) => { pending.push(p); },
-        onRequest: (event) => { events.push(event); },
-        fetch: async (_url, init) => {
-          upstream.push((await new Response(init?.body).json()).input);
-          return Response.json({
-            model, output: [], usage: { input_tokens: 20000, input_tokens_details: { cached_tokens: 19800 } },
-          });
-        },
-      });
-      const send = async (input: unknown[]) => {
-        const res = await proxy(new Request('http://localhost/backend-api/codex/responses', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-fiche-session-id': 'codex-thread' },
-          body: JSON.stringify({ model, reasoning: { effort: 'medium' }, input, ...fields }),
-        }));
-        expect(res.status).toBe(200);
-        await res.text();
-        await Promise.all(pending);
-        return Number(res.headers.get('x-fiche-saved-tokens'));
-      };
+      const { send, upstream, events } = codexProxy(fields);
       const earlier = [task, ...runScript('old', source), reminder, reminder];
       const input = [...earlier, ...runScript('one', source), ...runScript('two', 'ok'), reminder, reminder];
       const compact = 'Script completed (0.145s)\n';
