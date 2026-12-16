@@ -505,6 +505,23 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
         return (pa.usdPricedRequests ?? 0) == 0 && (pa.usdUnpricedRequests ?? 0) > 0
     }
 
+    public var menuBarSummary: String {
+        var lines = [
+            "Fiche active. All models, all time.",
+            Fmt.rawInputSummary(rawSavedTokens),
+            Fmt.weightedInputSummary(savedInputTokens)
+        ]
+        if allRequestsUnpriced {
+            lines.append("Pricing unavailable.")
+        } else {
+            lines.append(savedUsd == 0 ? "Estimated cost unchanged." : "Estimated \(Fmt.savingsUsd(savedUsd)).")
+            if let count = pricingAssumptions?.usdUnpricedRequests, count > 0 {
+                lines.append("Excludes \(count) unpriced \(count == 1 ? "request" : "requests").")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         let reqs = c.firstInt("requests") ?? 0
@@ -562,6 +579,7 @@ public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
     public let savedUsd: Double
     public let stages: [String]
     public let hygieneOutcome: String?
+    public let rewriteLimitReached: Bool
     public let compressed: Bool
     public let cacheReadTokens: Double?
     public let cacheHitPct: Double?
@@ -571,6 +589,7 @@ public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
 
     public var stageSummary: String {
         if !stages.isEmpty { return stages.prefix(4).map(Fmt.stageLabel).joined(separator: ", ") }
+        if rewriteLimitReached { return "rewrite limit reached" }
         if compressed { return "compressed" }
         switch hygieneOutcome {
         case "no_change": return "text unchanged"
@@ -583,18 +602,15 @@ public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
 
     public var savingsSummary: String {
         var lines = ["Latest proxy request across all sessions."]
-        if savedTokens == 0 {
-            lines.append("Raw input unchanged.")
+        if inputTokens == 0 {
+            lines.append("Input usage unavailable.")
         } else {
-            let unit = abs(savedTokens) == 1 ? "token" : "tokens"
-            lines.append("\(Fmt.tokens(abs(savedTokens))) raw input \(unit) \(savedTokens > 0 ? "removed" : "added").")
+            lines.append(Fmt.rawInputSummary(savedTokens))
+            if let weighted = weightedSavedTokens, weighted != 0 {
+                lines.append(Fmt.weightedInputSummary(weighted))
+            }
         }
-        if let weighted = weightedSavedTokens, weighted != 0 {
-            let magnitude = abs(weighted)
-            let count = Fmt.tokens(magnitude)
-            let unit = magnitude == 1 ? "token" : "tokens"
-            lines.append("Estimate of \(count) cache-weighted \(unit) \(weighted > 0 ? "saved" : "added").")
-        }
+        if rewriteLimitReached { lines.append("Rewrite limit reached. Earlier edits were preserved.") }
         if let cacheHitPct {
             lines.append("\(Fmt.pct(cacheHitPct)) of input served from cache.")
         }
@@ -626,6 +642,7 @@ public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
         self.savedUsd = c.firstDouble("savedUsd", "saved_usd") ?? 0
         self.stages = c.firstStringArray("stages") ?? []
         self.hygieneOutcome = c.firstString("hygieneOutcome", "hygiene_outcome")
+        self.rewriteLimitReached = c.firstBool("rewriteLimitReached", "rewrite_limit_reached") ?? false
         let hasStagesOrSaved = !self.stages.isEmpty || self.savedTokens > 0
         self.compressed = c.firstBool("compressed") ?? hasStagesOrSaved
         self.cacheReadTokens = c.firstDouble("cacheReadTokens", "cache_read_tokens", "cachedTokens", "cached_tokens")
@@ -639,6 +656,7 @@ public struct LastTurnSnapshot: Decodable, Sendable, Equatable {
 public struct SessionRollup: Decodable, Sendable, Equatable {
     public let sessionId: String?
     public let turns: Int
+    public let turnsWithInput: Int
     public let compressedTurns: Int
     public let savedTokens: Double
     public let weightedSavedTokens: Double?
@@ -650,7 +668,9 @@ public struct SessionRollup: Decodable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: DynamicCodingKey.self)
         self.sessionId = c.firstString("sessionId", "session_id")
-        self.turns = c.firstInt("turns") ?? 0
+        self.turns = max(0, c.firstInt("turns") ?? 0)
+        let missing = c.firstInt("missingInputTurns", "missing_input_turns") ?? 0
+        self.turnsWithInput = max(0, turns - max(0, missing))
         self.compressedTurns = c.firstInt("compressedTurns", "compressed_turns") ?? 0
         self.savedTokens = c.firstDouble("savedTokens", "saved_tokens") ?? 0
         self.weightedSavedTokens = c.firstDouble("weightedSavedTokens", "weighted_saved_tokens")
@@ -1241,6 +1261,18 @@ public struct PluginsResponse: Decodable, Sendable {
 // MARK: - Formatting Helpers
 
 public enum Fmt {
+    fileprivate static func rawInputSummary(_ saved: Double) -> String {
+        guard saved != 0 else { return "Raw input unchanged." }
+        let unit = abs(saved) == 1 ? "token" : "tokens"
+        return "\(tokens(abs(saved))) raw input \(unit) \(saved > 0 ? "removed" : "added")."
+    }
+
+    fileprivate static func weightedInputSummary(_ saved: Double) -> String {
+        guard saved != 0 else { return "Cache-weighted input unchanged." }
+        let unit = abs(saved) == 1 ? "token" : "tokens"
+        return "Estimate of \(tokens(abs(saved))) cache-weighted \(unit) \(saved > 0 ? "saved" : "added")."
+    }
+
     public static func tokens(_ raw: Double) -> String {
         guard raw.isFinite else { return "0" }
         let absVal = abs(raw)

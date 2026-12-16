@@ -864,6 +864,7 @@ struct PopoverView: View {
 
             if let turn {
                 let negColor = lossColor(theme: theme)
+                let missingInput = turn.inputTokens == 0
                 HStack(spacing: 3) {
                     Text(Fmt.compactModelName(turn.model))
                         .lineLimit(1)
@@ -871,7 +872,7 @@ struct PopoverView: View {
                         .minimumScaleFactor(0.90)
                         .layoutPriority(0.9)
 
-                    if abs(turn.savedTokens) >= 0.5 {
+                    if !missingInput, abs(turn.savedTokens) >= 0.5 {
                         Text("· \(Fmt.signedTokenDelta(turn.savedTokens)) raw")
                             .foregroundStyle(
                                 turn.savedTokens < -0.5
@@ -881,7 +882,10 @@ struct PopoverView: View {
                             .layoutPriority(1)
                     }
 
-                    if let weighted = turn.weightedSavedTokens, weighted != 0 {
+                    if missingInput {
+                        Text("· input usage unavailable")
+                            .lineLimit(1)
+                    } else if let weighted = turn.weightedSavedTokens, weighted != 0 {
                         Text("· \(Fmt.signedTokenDelta(weighted)) weighted")
                             .foregroundStyle(weighted < 0 ? negColor : theme.secondaryText)
                             .lineLimit(1)
@@ -897,7 +901,7 @@ struct PopoverView: View {
 
                 Spacer(minLength: 4)
 
-                if abs(turn.savedUsd) > 0 {
+                if !missingInput, abs(turn.savedUsd) > 0 {
                     Text(turn.savedUsd < 0 ? "\(Fmt.usd(abs(turn.savedUsd))) cost" : Fmt.usd(turn.savedUsd))
                         .font(.system(size: stripFontSize, weight: .medium))
                         .foregroundStyle(turn.savedUsd < 0 ? negColor : theme.secondaryText)
@@ -1278,7 +1282,12 @@ struct PopoverView: View {
             }
 
             if let session = controller.lastTurn?.session, session.turns > 0 {
-                SectionHeader(title: "Latest Session")
+                SectionHeader(
+                    title: "Latest Session",
+                    trailing: session.turnsWithInput < session.turns
+                        ? "\(session.turnsWithInput)/\(session.turns) with input usage"
+                        : nil
+                )
                 Band {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 1) {
@@ -1286,6 +1295,8 @@ struct PopoverView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(theme.primaryText)
                                 .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                             if let hit = session.avgCacheHitPct {
                                 Text("Avg cache hit \(Fmt.pct(hit))")
                                     .font(.caption)
@@ -1294,24 +1305,30 @@ struct PopoverView: View {
                             }
                         }
                         Spacer()
-                        VStack(alignment: .trailing, spacing: 1) {
-                            let raw = Fmt.signedTokenDelta(session.savedTokens)
-                            let weighted = session.weightedSavedTokens.map { " · \(Fmt.signedTokenDelta($0)) weighted" } ?? ""
-                            Text("\(raw) raw\(weighted)")
-                                .font(.subheadline.weight(.semibold))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .foregroundStyle(session.savedTokens < 0 ? lossColor(theme: theme) : theme.primaryText)
-                            Text(Fmt.savingsUsd(session.savedUsd))
+                        if session.turnsWithInput == 0 {
+                            Text("Savings unavailable")
                                 .font(.caption)
-                                .foregroundStyle(session.savedUsd < 0 ? lossColor(theme: theme) : theme.secondaryText)
-                                .monospacedDigit()
+                                .foregroundStyle(theme.secondaryText)
+                        } else {
+                            VStack(alignment: .trailing, spacing: 1) {
+                                let raw = Fmt.signedTokenDelta(session.savedTokens)
+                                let weighted = session.weightedSavedTokens.map { " · \(Fmt.signedTokenDelta($0)) weighted" } ?? ""
+                                Text("\(raw) raw\(weighted)")
+                                    .font(.subheadline.weight(.semibold))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .foregroundStyle(session.savedTokens < 0 ? lossColor(theme: theme) : theme.primaryText)
+                                Text(Fmt.savingsUsd(session.savedUsd))
+                                    .font(.caption)
+                                    .foregroundStyle(session.savedUsd < 0 ? lossColor(theme: theme) : theme.secondaryText)
+                                    .monospacedDigit()
+                            }
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .help("The session of the most recent request. Raw counts include cached tokens. Weighted counts use full-price equivalents when every turn has usage and rates.")
+                    .help("Only turns with reported input count toward savings. Raw counts include cached tokens. Weighted counts use full-price equivalents when rates are available.")
                 }
             }
 
