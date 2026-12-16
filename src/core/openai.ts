@@ -2851,7 +2851,9 @@ export async function transformOpenAIResponses(
       info.outgoingTextChars = countResponsesOutgoingTextChars(req);
       return { body: getPinBodyResp(), info };
     }
-    info.reason = info.transformBudgetExceeded ? 'transform_budget_exceeded' : 'image_disabled';
+    info.reason = info.transformBudgetExceeded
+      ? 'transform_budget_exceeded'
+      : hygieneStats?.sealLimitReached ? 'hygiene_seal_limit' : 'image_disabled';
     if (pinChars > 0) info.outgoingTextChars = countResponsesOutgoingTextChars(req);
     return { body: getPinBodyResp(), info };
   }

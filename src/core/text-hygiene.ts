@@ -152,6 +152,8 @@ export interface WireHygieneStats {
   readonly stageMs?: Record<string, number>;
   /** E7: True when `transformBudgetMs` was exceeded and remaining stages skipped. */
   readonly budgetExceeded?: boolean;
+  /** An otherwise useful rewrite could not be remembered for prefix replay. */
+  readonly sealLimitReached?: boolean;
 }
 
 const MAX_HYGIENE_BLOCK_CHARS = 2 * 1024 * 1024;
@@ -1709,6 +1711,7 @@ function runWireTextEngine(args: {
       ? effectiveOpts.transformBudgetMs
       : 0;
   let budgetExceeded = false;
+  let sealLimitReached = false;
   const isBudgetExceeded = (): boolean => {
     if (budgetExceeded) return true;
     if (budgetMs > 0 && nowMs() - engineStart >= budgetMs) {
@@ -2014,7 +2017,10 @@ function runWireTextEngine(args: {
     if (sessionKey && !alreadySealedStage2) {
       const sealed = recordStage2SealKey(sessionKey, stage2SlotSig, sealField);
       // A full table cannot replay another changed block on the next turn.
-      if (immutablePrefix && !sealed) continue;
+      if (immutablePrefix && !sealed) {
+        sealLimitReached = true;
+        continue;
+      }
     }
     tSlot.setText(cleaned.text);
     stage2AppliedTexts[i] = cleaned.text;
@@ -2533,6 +2539,7 @@ function runWireTextEngine(args: {
   if (!changed && !tailHydrated) {
     return {
       ...emptyWireStats(),
+      ...(sealLimitReached ? { sealLimitReached: true } : {}),
       ...(stageMsOut ? { stageMs: stageMsOut } : {}),
       ...(budgetExceeded ? { budgetExceeded: true } : {}),
     };

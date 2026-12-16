@@ -95,9 +95,13 @@ describe('Astra Responses with multipart Codex tool results', () => {
     expect((await transform(second)).sent).toEqual(b.sent);
   });
 
-  it.each([{}, { prompt_cache_retention: '24h' }])(
-    'compacts all appended results before trailing developer messages with %j',
-    async (fields) => {
+  it.each([
+    [{}, 0],
+    [{ prompt_cache_retention: '24h' }, 0],
+    [{ prompt_cache_retention: '24h' }, 1024],
+  ] as const)(
+    'compacts appended results before developer messages with %j and %i prior headers',
+    async (fields, used) => {
       const model = 'gpt-6.3-astra';
       const upstream: unknown[] = [];
       const events: ProxyEvent[] = [];
@@ -133,6 +137,10 @@ describe('Astra Responses with multipart Codex tool results', () => {
       ];
       const saved = 2 * estimateTokensSavedSourced(header, compact).tokens;
       expect(await send(earlier)).toBe(0);
+      const initial = events[0]!.info!;
+      const key = initial.sessionKey ?? initial.firstUserSha8;
+      for (let i = 0; i < used; i++) recordStage2SealKey(key, i.toString(16).padStart(16, '0'), 'sealedExecHeaders');
+      if (used) expect(JSON.parse(serializeSessionState()).sessions[0].sealedExecHeaders).toHaveLength(used);
       expect(await send(input)).toBe(saved);
       expect(await send([...input, reminder])).toBe(saved);
       expect(upstream).toEqual([earlier, expected, [...expected, reminder]]);
@@ -200,16 +208,46 @@ describe('Astra Responses with multipart Codex tool results', () => {
     expect((await transform(input.slice(0, -1), {}, fields)).sent).toEqual(input.slice(0, -1));
   });
 
+  it('resumes fresh trims after 1,024 headers without rewriting an unsealed pre-upgrade tail', async () => {
+    const first = [task, ...runScript('first', source)];
+    const { info, sent } = await transform(first);
+    const key = info.sessionKey ?? info.firstUserSha8;
+    for (let i = 1; i < 1024; i++) recordStage2SealKey(key, i.toString(16).padStart(16, '0'), 'sealedExecHeaders');
+    const old = serializeSessionState();
+    resetSessionState();
+    restoreSessionState(old);
+
+    // The old release sent this last result unchanged when the table filled.
+    const unsealed = runScript('unsealed', source);
+    const history = [...first, ...unsealed];
+    expect((await transform(history)).sent).toEqual([...sent, ...unsealed]);
+    const input = [...history, ...runScript('fresh', source), reminder, reminder];
+    const fresh = await transform(input);
+    expect(fresh.sent.slice(0, history.length)).toEqual([...sent, ...unsealed]);
+    expect(fresh.sent[history.length + 1].output[0].text).toBe('Script completed (0.145s)\n');
+    expect(fresh.info.textHygieneSavedTokens).toBe(2 * (info.textHygieneSavedTokens ?? 0));
+    const snapshot = serializeSessionState();
+    expect(JSON.parse(snapshot).sessions[0].sealedExecHeaders).toHaveLength(1025);
+    resetSessionState();
+    restoreSessionState(snapshot);
+    expect((await transform(input)).sent).toEqual(fresh.sent);
+  });
+
   it.each([
     ['sealedStage2SlotKeys', 512, 'shell', bulkPayload],
-    ['sealedExecHeaders', 1024, 'exec', source],
+    ['sealedExecHeaders', 16384, 'exec', source],
   ] as const)('leaves a new output intact when %s is full', async (field, limit, name, payload) => {
     const { info } = await transform([task]);
     const key = info.sessionKey ?? info.firstUserSha8;
     expect(key).toBeTruthy();
     for (let n = 0; n < limit; n++) recordStage2SealKey(key, n.toString(16).padStart(16, '0'), field);
+    expect(JSON.parse(serializeSessionState()).sessions[0][field]).toHaveLength(limit);
+    expect(recordStage2SealKey(key, 'ffffffffffffffff', field)).toBe(false);
     const input = [task, ...runScript('new', payload, header, name)];
-    expect((await transform(input)).sent).toEqual(input);
+    const first = await transform(input);
+    expect(first.sent).toEqual(input);
+    expect(first.info.reason).toBe('hygiene_seal_limit');
+    expect(first.info.textHygieneSavedTokens ?? 0).toBe(0);
     expect((await transform([...input, reminder, reminder])).sent.slice(0, input.length)).toEqual(input);
   });
 

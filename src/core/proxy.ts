@@ -2958,6 +2958,7 @@ let responseContentType: string | undefined;
             !r.info.compressed &&
             r.info.reason !== 'mmu_hydrate' &&
             r.info.reason !== 'holdout_passthrough' &&
+            r.info.reason !== 'hygiene_seal_limit' &&
             r.info.reason !== 'transform_budget_exceeded'
           ) {
             if (requestScope === 'out_of_scope') {
