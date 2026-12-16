@@ -93,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         button.image = FicheMenuBarIcon.makeTemplateImage(phase: controller.phase)
         button.title = display.text
         button.setAccessibilityLabel(display.accessibilityText)
+        button.toolTip = display.accessibilityText
     }
 
     @objc private func togglePopover(_ sender: Any?) {
@@ -352,45 +353,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .paused:
             return ("Paused", "Fiche compression paused")
         case .live:
-            let compressed = stats?.compressedRequests ?? 0
-            let savedTokens = stats?.savedInputTokens ?? 0
-            let savedPct = stats?.savedPct ?? 0
-            let savedUsd = stats?.savedUsd ?? 0
-
-            guard compressed > 0 || savedTokens != 0 else {
+            guard let stats else { return ("fiche", "Fiche active, waiting for statistics") }
+            guard stats.compressedRequests > 0 || stats.savedInputTokens != 0 ||
+                  stats.rawSavedTokens != 0 || stats.savedUsd != 0 else {
                 return ("fiche", "Fiche active, no compressed turns yet")
             }
 
-            let unpricedAll = stats?.allRequestsUnpriced ?? false
-            let isOverhead = savedTokens < 0 || savedUsd < 0
-            let usdStr: String = {
-                if unpricedAll {
-                    return "unpriced"
-                }
-                if isOverhead && savedUsd < 0 {
-                    return "\(Fmt.usd(abs(savedUsd))) cost"
-                }
-                return Fmt.usd(savedUsd)
-            }()
-            let summary: String
-            if abs(savedPct) >= 0.5 {
-                summary = "\(Fmt.signedPctDelta(savedPct)) · \(usdStr)"
-            } else if savedTokens != 0 {
-                summary = "\(Fmt.signedTokenDelta(savedTokens)) · \(usdStr)"
+            let change: String
+            if abs(stats.savedPct) >= 0.5 {
+                change = Fmt.signedPctDelta(stats.savedPct)
+            } else if stats.savedInputTokens != 0 {
+                change = Fmt.signedTokenDelta(stats.savedInputTokens)
             } else {
-                summary = "\(compressed) req · \(usdStr)"
+                change = "\(stats.compressedRequests) req"
             }
 
-            let accessibilityText: String
-            if unpricedAll {
-                accessibilityText = "Fiche active: \(Fmt.signedTokenDelta(savedTokens)) tokens delta, pricing unavailable"
-            } else if isOverhead {
-                accessibilityText = "Fiche active: \(Fmt.signedTokenDelta(savedTokens)) tokens overhead, \(Fmt.usd(abs(savedUsd))) net cost"
+            let price: String
+            if stats.allRequestsUnpriced {
+                price = "unpriced"
+            } else if stats.savedUsd < 0 || stats.savedInputTokens < 0 {
+                price = Fmt.savingsUsd(stats.savedUsd)
             } else {
-                accessibilityText = "Fiche active: \(Fmt.tokens(savedTokens)) tokens saved, \(usdStr) saved"
+                price = Fmt.usd(stats.savedUsd)
             }
-
-            return (summary, accessibilityText)
+            return ("\(change) · \(price)", stats.menuBarSummary)
         }
     }
 }

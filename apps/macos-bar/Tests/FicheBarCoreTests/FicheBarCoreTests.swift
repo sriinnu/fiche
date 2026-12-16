@@ -2,6 +2,55 @@ import XCTest
 @testable import FicheBarCore
 
 final class FicheBarCoreTests: XCTestCase {
+    func testMenuSeparatesRawWeightedAndDollarDirections() throws {
+        func summary(_ json: String) throws -> String {
+            try JSONDecoder().decode(ProxyStatsResponse.self, from: Data(json.utf8)).menuBarSummary
+        }
+
+        let cost = try summary(#"{"saved_input_tokens":729,"raw_saved_tokens":14580,"saved_usd":-0.007}"#)
+        XCTAssertTrue(cost.contains("All models, all time"))
+        XCTAssertTrue(cost.contains("raw input tokens removed"))
+        XCTAssertTrue(cost.contains("729 cache-weighted tokens saved"))
+        XCTAssertTrue(cost.contains("$0.007 cost"))
+
+        let saved = try summary(#"{"saved_input_tokens":-55,"raw_saved_tokens":1,"saved_usd":0.301}"#)
+        XCTAssertTrue(saved.contains("1 raw input token removed"))
+        XCTAssertTrue(saved.contains("55 cache-weighted tokens added"))
+        XCTAssertTrue(saved.contains("$0.30 saved"))
+
+        let missing = try summary(#"{"pricing_assumptions":{"usd_unpriced_requests":3}}"#)
+        XCTAssertTrue(missing.contains("Pricing unavailable"))
+        XCTAssertFalse(missing.contains("$"))
+        let partial = try summary(#"{"pricing_assumptions":{"usd_priced_requests":2,"usd_unpriced_requests":1}}"#)
+        XCTAssertTrue(partial.contains("Excludes 1 unpriced request."))
+    }
+
+    func testSessionCoverageHandlesOlderDaemonsAndPartialReports() throws {
+        func count(_ json: String) throws -> Int {
+            try JSONDecoder().decode(SessionRollup.self, from: Data(json.utf8)).turnsWithInput
+        }
+        XCTAssertEqual(try count(#"{"turns":12}"#), 12)
+        XCTAssertEqual(try count(#"{"turns":12,"missingInputTurns":3}"#), 9)
+        XCTAssertEqual(try count(#"{"turns":12,"missing_input_turns":12}"#), 0)
+        XCTAssertEqual(try count(#"{"turns":12,"missingInputTurns":15}"#), 0)
+    }
+
+    func testLatestTurnDistinguishesLimitsAndMissingInputFromUnchangedText() throws {
+        let decoder = JSONDecoder()
+        let limited = try decoder.decode(LastTurnSnapshot.self, from: Data(
+            #"{"inputTokens":824,"rewriteLimitReached":true,"hygieneOutcome":"no_change"}"#.utf8
+        ))
+        XCTAssertEqual(limited.stageSummary, "rewrite limit reached")
+        XCTAssertTrue(limited.savingsSummary.contains("Rewrite limit reached"))
+
+        let missing = try decoder.decode(LastTurnSnapshot.self, from: Data(
+            #"{"inputTokens":0,"stages":["codex_exec"]}"#.utf8
+        ))
+        XCTAssertTrue(missing.savingsSummary.contains("Input usage unavailable"))
+        XCTAssertFalse(missing.savingsSummary.contains("unchanged"))
+        XCTAssertTrue(missing.savingsSummary.contains("EXEC"))
+    }
+
     func testLatestTurnSeparatesRawAndCacheWeightedSavings() throws {
         func decode(_ json: String) throws -> LastTurnSnapshot {
             try JSONDecoder().decode(LastTurnSnapshot.self, from: Data(json.utf8))

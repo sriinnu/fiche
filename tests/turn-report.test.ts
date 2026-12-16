@@ -7,12 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { setAllowedModelBases } from '../src/core/applicability.js';
 import { createProxy } from '../src/core/proxy.js';
 import { toTrackEvent, type TrackEvent } from '../src/core/tracker.js';
+import { DashboardState } from '../src/dashboard.js';
 import { handleMcpMessage, resetMcpStatsForTests } from '../src/mcp/server.js';
 import {
   computeTurnSnapshot,
   formatAgyHookJson,
   formatClaudeStatusLine,
   formatCliLine,
+  formatTurnReportMarkdown,
   readTurnReport,
   runTurnReportCli,
 } from '../src/turn-report.js';
@@ -24,7 +26,6 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
   const savedFicheLog = process.env.FICHE_LOG;
   const savedPrices = process.env.INKLING_PRICES;
   const savedFichePrices = process.env.FICHE_PRICES;
-  const savedFetch = globalThis.fetch;
   const tmpDirs: string[] = [];
 
   function makeTmpDir(): string {
@@ -42,7 +43,6 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
     else process.env.INKLING_PRICES = savedPrices;
     if (savedFichePrices === undefined) delete process.env.FICHE_PRICES;
     else process.env.FICHE_PRICES = savedFichePrices;
-    globalThis.fetch = savedFetch;
     setAllowedModelBases(null);
     resetMcpStatsForTests();
     for (const d of tmpDirs.splice(0)) {
@@ -72,6 +72,63 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
     expect(turn.savedTokens).toBe(1_000);
     expect(turn.weightedSavedTokens).toBe(cached ? 50 : 1_000);
     expect(turn.savedUsd).toBeCloseTo(usd, 6);
+  });
+
+  it('keeps a successful Astra turn visible without crediting a local trim when input usage is missing', async () => {
+    process.env.FICHE_PRICES = 'kosha';
+    const events = path.join(makeTmpDir(), 'events.jsonl');
+    const row: TrackEvent = {
+      ts: '2026-12-12T12:00:00.000Z', method: 'POST', path: '/v1/responses', status: 200,
+      duration_ms: 420, model: 'gpt-6.3-astra', first_user_sha8: '01fab345', compressed: true,
+      text_hygiene_saved_tokens: 1_000, text_hygiene_stages: ['codex_exec'],
+    };
+    const measured = { ...row, input_tokens: 20_000, cached_tokens: 18_000 };
+    const missing = { ...row, ts: '2026-12-12T12:00:01.000Z' };
+    fs.writeFileSync(events, [measured, missing].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const report = readTurnReport(events);
+    expect(report.lastTurn).toMatchObject({ ts: missing.ts, savedTokens: 0, savedUsd: 0, stages: ['codex_exec'] });
+    expect(report.lastTurn).not.toHaveProperty('weightedSavedTokens');
+    expect(report.session).toMatchObject({
+      turns: 2, missingInputTurns: 1, savedTokens: 1_000, weightedSavedTokens: 50, savedUsd: 0.0004,
+    });
+    const dash = new DashboardState(undefined, async () => new Map());
+    await dash.replay(events);
+    expect(await dash.serveStats().json()).toMatchObject({
+      raw_saved_tokens: report.session.savedTokens, saved_usd: report.session.savedUsd,
+    });
+    for (const format of [formatCliLine, formatClaudeStatusLine, formatTurnReportMarkdown]) {
+      expect(format(report)).toContain('input usage unavailable');
+      expect(format(report)).toContain('1/2 with input usage');
+    }
+    expect(formatCliLine(report)).toContain('-50 cache-weighted');
+    fs.writeFileSync(events, [row, missing].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const empty = readTurnReport(events);
+    expect(empty.session).toMatchObject({ turns: 2, missingInputTurns: 2, savedTokens: 0, savedUsd: 0 });
+    expect(empty.session).not.toHaveProperty('weightedSavedTokens');
+    expect(formatCliLine(empty)).not.toContain('0 tok');
+    expect(formatClaudeStatusLine(empty)).not.toContain('sess ');
+    expect(formatTurnReportMarkdown(empty)).not.toContain('saved');
+    expect(formatAgyHookJson(empty)).toEqual({});
+  });
+
+  it('does not credit a reported price cliff without input usage', () => {
+    const outputOnly = computeTurnSnapshot({
+      ts: '2026-12-12T12:00:00.000Z', method: 'POST', path: '/v1/responses', status: 200,
+      duration_ms: 10, model: 'gpt-6.3-astra', compressed: true, text_hygiene_saved_tokens: 100,
+      input_tokens: 0, output_tokens: 50, cliff_avoided_at: 200_000, cliff_saved_usd: 2,
+    });
+    expect(outputOnly).toMatchObject({ savedTokens: 0, savedUsd: 0 });
+    expect(outputOnly).not.toHaveProperty('cliffSavedUsd');
+    expect(outputOnly).not.toHaveProperty('cliffAvoidedAt');
+  });
+
+  it('counts Anthropic cache reads as reported input even on a fully cached turn', () => {
+    const cached = computeTurnSnapshot({
+      ts: '2026-12-12T12:00:00.000Z', method: 'POST', path: '/v1/messages', status: 200,
+      duration_ms: 10, model: 'claude-sonnet-4-5', compressed: true,
+      input_tokens: 0, cache_read_tokens: 4_000, text_hygiene_saved_tokens: 50,
+    });
+    expect(cached).toMatchObject({ savedTokens: 50, inputTokens: 4_000, cacheHitPct: 100 });
   });
 
   it('uses the recorded Kosha rate for offline turns without changing explicit pricing', () => {
@@ -156,6 +213,11 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
       expect(line).toContain(' 0 raw tok / 0 cache-weighted');
       expect(line).toContain('[' + label + ']');
     }
+    const limited = computeTurnSnapshot({
+      ...row, reason: 'hygiene_seal_limit', hygiene_outcome: 'no_change', compressed: false,
+    });
+    expect(limited.savedTokens).toBe(0);
+    expect(formatCliLine({ ...report, lastTurn: limited })).toContain('[rewrite limit reached]');
     const overhead = computeTurnSnapshot({ ...row, baseline_tokens: 19_995, baseline_probe_status: 'ok', compressed: true });
     expect(formatCliLine({ ...report, lastTurn: overhead })).toContain('+5 raw tok / +0.25 cache-weighted (+$0.000002)');
     for (const missing of [{ ...row, input_tokens: 0 }, { ...row, model: 'unknown-uncosted-model' }]) {
@@ -272,7 +334,7 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
     expect(runTurnReportCli(['--bad-flag'], eventsFile).code).toBe(2);
   });
 
-  it('persists text_hygiene_stages in TrackEvent and emits x-fiche-* downstream proxy headers', async () => {
+  it.each([true, false])('keeps proxy stages and credits turn savings only with usage (reported %s)', async (reported) => {
     setAllowedModelBases(['gpt-6-astra']);
     const sharedDesc =
       'Strict workspace validation rule: verify files on disk before proposing edits, inspect full surrounding context carefully, preserve formatting conventions cleanly, and confirm all tests pass after edits.';
@@ -299,28 +361,23 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
       2,
     );
 
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          id: 'resp_1',
-          model: 'gpt-6-astra',
-          usage: {
-            input_tokens: 1500,
-            input_tokens_details: { cached_tokens: 1200 },
-            output_tokens: 20,
-          },
-          output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      )) as typeof fetch;
-
     const capturedEvents: TrackEvent[] = [];
+    const pending: Promise<unknown>[] = [];
     const proxy = createProxy({
-      passthroughOpenAIUpstream: 'https://openai.test',
+      openAIUpstream: 'https://openai.test',
       transform: {},
-      onRequest: (e) => {
-        capturedEvents.push(toTrackEvent(e));
-      },
+      fetch: async () => Response.json({
+        id: 'resp_1',
+        model: 'gpt-6-astra',
+        usage: reported ? {
+          input_tokens: 1500,
+          input_tokens_details: { cached_tokens: 1200 },
+          output_tokens: 20,
+        } : undefined,
+        output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }],
+      }),
+      waitUntil: (p) => { pending.push(p); },
+      onRequest: (e) => { capturedEvents.push(toTrackEvent(e)); },
     });
 
     const reqBody = {
@@ -343,7 +400,7 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
 
     expect(res.status).toBe(200);
     await res.text();
-    await new Promise((r) => setTimeout(r, 20));
+    await Promise.all(pending);
 
     const savedHdr = Number(res.headers.get('x-fiche-saved-tokens'));
     const stagesHdr = res.headers.get('x-fiche-stages') ?? '';
@@ -354,6 +411,10 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
     expect(capturedEvents).toHaveLength(1);
     expect(capturedEvents[0]!.text_hygiene_stages).toContain('tscg');
     expect(capturedEvents[0]!.text_hygiene_stages).toContain('toon');
+    const turn = computeTurnSnapshot(capturedEvents[0]!);
+    expect(turn.inputTokens).toBe(reported ? 1500 : 0);
+    expect(turn.savedTokens).toBe(reported ? savedHdr : 0);
+    if (!reported) expect(turn.savedUsd).toBe(0);
   });
 
   it('surfaces live proxy stats via fiche-mcp stats & textEngine via check_model', async () => {

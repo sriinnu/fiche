@@ -48,6 +48,7 @@ export interface TurnSavingsSnapshot {
   readonly cacheHitPct: number | null;
   readonly stages: readonly string[];
   readonly hygieneOutcome?: TrackEvent['hygiene_outcome'];
+  readonly rewriteLimitReached?: boolean;
   readonly cliffAvoidedAt?: number;
   readonly cliffSavedUsd?: number;
   readonly inputTokens: number;
@@ -58,6 +59,8 @@ export interface TurnSavingsSnapshot {
 export interface SessionSavingsRollup {
   readonly sessionId: string | null;
   readonly turns: number;
+  /** Turns excluded from savings because the provider did not report input usage. */
+  readonly missingInputTurns?: number;
   readonly compressedTurns: number;
   readonly savedTokens: number;
   readonly weightedSavedTokens?: number;
@@ -157,6 +160,7 @@ function computeTurnSnapshotWithCache(
 
   const cachedTokens = isInclusiveUsage ? Math.max(0, Math.min(inp, rawCached)) : cr;
   const inputTokens = isInclusiveUsage ? inp : inp + cc + cr;
+  const hasInput = inputTokens > 0;
 
   const parsedMs = Date.parse(ev.ts);
   const eventMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
@@ -169,7 +173,7 @@ function computeTurnSnapshotWithCache(
     ev.baseline_probe_status === 'ok' &&
     typeof ev.baseline_tokens === 'number' &&
     ev.baseline_tokens > 0 &&
-    inputTokens > 0 &&
+    hasInput &&
     (isOpenAI ||
       isGoogle ||
       isUsableAnthropicBaselineProbe({
@@ -187,9 +191,11 @@ function computeTurnSnapshotWithCache(
   const imageTok = ev.image_tokens ?? 0;
   const imgSaved = ev.compressed ? baselineImaged - imageTok - nativeTok : 0;
 
-  const savedTokens = hasMeasuredBaseline
-    ? Math.round((ev.baseline_tokens ?? 0) - inputTokens)
-    : Math.round(hygieneTok + imgSaved - hydrationTok);
+  const rawDelta = hasMeasuredBaseline
+    ? (ev.baseline_tokens ?? 0) - inputTokens
+    : hygieneTok + imgSaved - hydrationTok;
+  // A local trim can be logged even if the stream ended before usage arrived.
+  const savedTokens = hasInput ? Math.round(rawDelta) : 0;
 
   let weightedSaved = 0;
   if (isOpenAI) {
@@ -241,10 +247,10 @@ function computeTurnSnapshotWithCache(
         warmth: oWarmth,
       }, priceCtx);
       weightedSaved = baselineEff - actualEff;
-    } else if (hygieneTok > 0 || hydrationTok > 0 || imgSaved !== 0) {
+    } else {
       weightedSaved = savedTokens;
     }
-    if (warmthState && inputTokens > 0) {
+    if (warmthState && hasInput) {
       warmthState.openai = {
         ts: completionSec,
         cachedOrPrefixTokens: cachedTokens > 0 ? cachedTokens : 0,
@@ -295,7 +301,7 @@ function computeTurnSnapshotWithCache(
     } else {
       weightedSaved = savedTokens;
     }
-    if (warmthState && inputTokens > 0) {
+    if (warmthState && hasInput) {
       warmthState.google = {
         ts: completionSec,
         cachedTokens: cachedTokens > 0 ? cachedTokens : 0,
@@ -307,7 +313,7 @@ function computeTurnSnapshotWithCache(
   } else {
     const readRate = anthropicReadRate(ev.model, priceCtx);
     const writeRate = anthropicWriteRate5m(ev.model, priceCtx);
-    const actualEff = inputTokens > 0
+    const actualEff = hasInput
       ? computeActualInputEffWithCacheTier(inp, cc, cr, cc1h, cc5m, readRate, writeRate)
       : 0;
     const cacheable = ev.baseline_cacheable_tokens ?? 0;
@@ -350,7 +356,7 @@ function computeTurnSnapshotWithCache(
       } else {
         weightedSaved = 0;
       }
-    } else if (savedTokens !== 0 && inputTokens > 0) {
+    } else if (savedTokens !== 0) {
       if (warm && cr === 0) {
         const unproxiedRaw = Math.max(0, inp + cc + hygieneTok - hydrationTok);
         const reusedTarget = prevCacheable > 0 ? prevCacheable : (warmthState?.anthropicObservedPrefix ?? 0);
@@ -373,7 +379,7 @@ function computeTurnSnapshotWithCache(
     } else {
       weightedSaved = savedTokens;
     }
-    if (warmthState && inputTokens > 0) {
+    if (warmthState && hasInput) {
       warmthState.anthropic = {
         ts: completionSec,
         cacheable: cacheable > 0 ? cacheable : (aPrev?.cacheable ?? 0),
@@ -389,7 +395,7 @@ function computeTurnSnapshotWithCache(
     }
   }
 
-  const cacheHitPct = inputTokens > 0 ? round1((cachedTokens / inputTokens) * 100) : null;
+  const cacheHitPct = hasInput ? round1((cachedTokens / inputTokens) * 100) : null;
 
   const mode = priceMode(priceCtx);
   const modelKey = `${mode}:${isGoogle ? 'g' : 'o'}:${ev.model ?? ''}:${inputTokens}`;
@@ -402,7 +408,7 @@ function computeTurnSnapshotWithCache(
     };
     rateCache?.set(modelKey, rates);
   }
-  const cliffUsd = ev.cliff_saved_usd ?? 0;
+  const cliffUsd = hasInput ? ev.cliff_saved_usd ?? 0 : 0;
   const tokUsd = rates.inUsd !== undefined ? (weightedSaved * rates.inUsd) / 1_000_000 : 0;
   const savedUsd = tokUsd >= 0 && cliffUsd > 0 ? Math.max(tokUsd, cliffUsd) : tokUsd;
 
@@ -420,14 +426,15 @@ function computeTurnSnapshotWithCache(
     status: ev.status,
     basis: hasMeasuredBaseline ? 'measured' : 'estimated',
     savedTokens,
-    ...(inputTokens > 0 && rates.inUsd !== undefined
+    ...(hasInput && rates.inUsd !== undefined
       ? { weightedSavedTokens: weightedSaved }
       : {}),
     savedUsd,
     cacheHitPct,
     stages: [...stageSet],
     ...(ev.hygiene_outcome ? { hygieneOutcome: ev.hygiene_outcome } : {}),
-    ...(ev.cliff_avoided_at !== undefined ? { cliffAvoidedAt: ev.cliff_avoided_at } : {}),
+    ...(ev.reason === 'hygiene_seal_limit' ? { rewriteLimitReached: true } : {}),
+    ...(hasInput && ev.cliff_avoided_at !== undefined ? { cliffAvoidedAt: ev.cliff_avoided_at } : {}),
     ...(cliffUsd > 0 ? { cliffSavedUsd: cliffUsd } : {}),
     inputTokens,
     cachedTokens,
@@ -692,29 +699,32 @@ export function readTurnReport(eventsFile: string, opts: ReadTurnReportOptions =
   let savedUsd = 0;
   let cliffSavedUsd = 0;
   let compressedTurns = 0;
+  let missingInputTurns = 0;
   let cacheWeightSum = 0;
   let cacheTokTotal = 0;
 
-  for (let i = 0; i < sessionSnapshots.length; i++) {
-    const snap = sessionSnapshots[i]!;
+  for (const snap of sessionSnapshots) {
+    if (snap.savedTokens > 0 || snap.stages.length > 0) compressedTurns += 1;
+    if (!(snap.inputTokens > 0)) {
+      missingInputTurns += 1;
+      continue;
+    }
     savedTokens += snap.savedTokens;
     if (snap.weightedSavedTokens === undefined) weightedSavedTokens = undefined;
     else if (weightedSavedTokens !== undefined) weightedSavedTokens += snap.weightedSavedTokens;
     savedUsd += snap.savedUsd;
     cliffSavedUsd += snap.cliffSavedUsd ?? 0;
-    if (snap.savedTokens > 0 || snap.stages.length > 0) compressedTurns += 1;
-    if (snap.inputTokens > 0) {
-      cacheTokTotal += snap.inputTokens;
-      cacheWeightSum += snap.cachedTokens;
-    }
+    cacheTokTotal += snap.inputTokens;
+    cacheWeightSum += snap.cachedTokens;
   }
 
   const session: SessionSavingsRollup = {
     sessionId,
     turns: sessionSnapshots.length,
+    ...(missingInputTurns > 0 ? { missingInputTurns } : {}),
     compressedTurns,
     savedTokens,
-    ...(weightedSavedTokens !== undefined ? { weightedSavedTokens: round6(weightedSavedTokens) } : {}),
+    ...(cacheTokTotal > 0 && weightedSavedTokens !== undefined ? { weightedSavedTokens: round6(weightedSavedTokens) } : {}),
     savedUsd: round6(savedUsd),
     cliffSavedUsd: round6(cliffSavedUsd),
     avgCacheHitPct: cacheTokTotal > 0 ? round1((cacheWeightSum / cacheTokTotal) * 100) : null,
@@ -762,6 +772,12 @@ function formatUsd(usd: number, style: 'compact' | 'cli' = 'compact'): string {
   return `${sign}$${abs.toFixed(2)}`;
 }
 
+function sessionCoverage(session: SessionSavingsRollup): string {
+  return session.missingInputTurns
+    ? ` (${session.turns - session.missingInputTurns}/${session.turns} with input usage)`
+    : '';
+}
+
 /** Markdown summary suitable for Antigravity `metadata.user_markdown`. */
 export function formatTurnReportMarkdown(payload: TurnReportPayload): string {
   const { lastTurn, session } = payload;
@@ -777,11 +793,14 @@ export function formatTurnReportMarkdown(payload: TurnReportPayload): string {
   const sessUsdPart = sessUsd ? ` (${sessUsd})` : '';
   const sessVerb = session.savedTokens < 0 ? 'delta' : 'session';
   const sessPart =
-    session.turns > 1
-      ? ` · ${sessVerb} **${formatSignedTokens(session.savedTokens)} tok**${sessUsdPart}, ${session.turns}t`
+    session.turns > 1 && session.missingInputTurns !== session.turns
+      ? ` · ${sessVerb} **${formatSignedTokens(session.savedTokens)} tok**${sessUsdPart}, ${session.turns}t${sessionCoverage(session)}`
       : '';
   const verb = lastTurn.savedTokens < 0 ? 'delta' : 'saved';
-  return `\`fiche\`${modelLabel} · ${verb} **${formatSignedTokens(lastTurn.savedTokens)} tok**${turnUsdPart}${cachePart}${stagesPart}${cliffPart}${sessPart}`;
+  const turn = lastTurn.inputTokens > 0
+    ? `${verb} **${formatSignedTokens(lastTurn.savedTokens)} tok**${turnUsdPart}${cachePart}`
+    : 'input usage unavailable';
+  return `\`fiche\`${modelLabel} · ${turn}${stagesPart}${cliffPart}${sessPart}`;
 }
 
 /** Antigravity `PostInvocation` hook JSON output (zero LLM tokens via empty `systemMessage`). */
@@ -819,10 +838,11 @@ function formatStatusLine(payload: TurnReportPayload, style: 'compact' | 'cli'):
       : `${raw} tok`;
   };
   const sessTokens = style === 'cli' ? delta(session) : formatSignedTokens(session.savedTokens);
-  const sessPart = session.turns > 1
-    ? ` | sess ${sessTokens}${sessUsd ? ` (${sessUsd})` : ''}`
+  const sessPart = session.turns > 1 && session.missingInputTurns !== session.turns
+    ? ` | sess ${sessTokens}${sessUsd ? ` (${sessUsd})` : ''}${sessionCoverage(session)}`
     : '';
-  return `fiche ${model}${delta(lastTurn)}${usdSuffix}${cache}${sessPart}`;
+  const turn = lastTurn.inputTokens > 0 ? `${delta(lastTurn)}${usdSuffix}${cache}` : 'input usage unavailable';
+  return `fiche ${model}${turn}${sessPart}`;
 }
 
 /** Compact single-line output for Claude Code `statusLine`. */
@@ -839,6 +859,7 @@ export function formatCliLine(payload: TurnReportPayload, color = false): string
     no_change: 'text unchanged', off: 'text off', not_eligible: 'text skipped', holdout: 'holdout',
   };
   const detail = lastTurn.stages.join('+') ||
+    (lastTurn.rewriteLimitReached && 'rewrite limit reached') ||
     (lastTurn.savedTokens === 0 && lastTurn.hygieneOutcome && labels[lastTurn.hygieneOutcome]);
   const stages = detail ? ' [' + detail + ']' : '';
   const full = `${line}${stages} (${session.turns}t)`;
