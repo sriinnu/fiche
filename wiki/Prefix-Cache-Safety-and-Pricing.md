@@ -33,4 +33,10 @@ curl -fsS http://127.0.0.1:47821/proxy-stats | jq '.by_model_today["gpt-6.3-astr
 
 The first command reports one turn. The second reports the local day. In the daily row, `raw_saved_tokens` counts input removed before cache discounts. `saved_tokens` expresses the change in full-price input token equivalents. `saved_usd` estimates the cost difference. For example, 1,000 tokens removed from a cached prefix at $0.40 per million save an estimated $0.0004.
 
+Why might a turn show zero savings in 0.21.5?
+
+- If the provider did not report positive input usage, Fiche excludes that turn from the savings estimate. When coverage is partial, the session summary shows how many turns have input usage data. The JSON report includes `missingInputTurns` when the session has gaps.
+- A turn with `rewriteLimitReached` ran out of space to record another safe rewrite. Fiche reserves 1,024 timing header entries per session. A session can borrow space from a shared pool of 65,536 extra entries, up to 16,384 entries per session in total. Existing rewrites stay in place.
+- An unchanged result can already be cheaper than a rewrite. Fiche keeps complete search hits when grouping repeated paths costs no more than pruning them.
+
 If raw savings rise while `priced` is false, check `pricing_assumptions.price_snapshot` in the same response. A daemon started before an upgrade can still be using its previous snapshot. Check `fiche status` and wait for active requests to finish before restarting.
