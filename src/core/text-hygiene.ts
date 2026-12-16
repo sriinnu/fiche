@@ -158,6 +158,7 @@ export interface WireHygieneStats {
 
 const MAX_HYGIENE_BLOCK_CHARS = 2 * 1024 * 1024;
 const TOKEN_EXACT_LIMIT_CHARS = 16_000;
+const DENSITY_MIN_CHARS = 2400;
 
 // ANSI / terminal control sequences (CSI, OSC, 2-byte ESC, BEL).
 // eslint-disable-next-line no-control-regex
@@ -629,6 +630,17 @@ function groupSearchHits(text: string): string | null {
     i = j;
   }
   return changed ? lines.join('\n') : null;
+}
+
+function groupSearchBeforePruning(text: string): string | null {
+  const grouped = groupSearchHits(text);
+  if (!grouped) return null;
+  const full = estimateTokensSavedSourced(text, grouped);
+  if (full.charEstimated || full.tokens === 0) return null;
+  // Preview without archiving a page the model may never need.
+  const preview = pruneLowDensityBlob(text, { minChars: DENSITY_MIN_CHARS });
+  const partial = estimateTokensSavedSourced(text, preview.text);
+  return !partial.charEstimated && full.tokens >= partial.tokens ? grouped : null;
 }
 
 /**
@@ -1272,6 +1284,7 @@ export function unwrapNestedJsonStrings(
 function cleanToolOutputCore(
   text: string,
   opts?: TextHygieneOptions,
+  compareSearch = false,
 ): { text: string; changed: boolean; stages: string[] } {
   if (typeof text !== 'string' || text.length === 0 || text.length > MAX_HYGIENE_BLOCK_CHARS) {
     return { text, changed: false, stages: [] };
@@ -1331,14 +1344,16 @@ function cleanToolOutputCore(
             opts?.enableDensityPrune !== false &&
             opts?.enableMmu !== false &&
             (opts?.enableMmu === true || opts?.deepTextCompact === true) &&
-            current.length >= 2400
+            current.length >= DENSITY_MIN_CHARS
           ) {
+            const grouped = compareSearch && current === text ? groupSearchBeforePruning(text) : null;
+            if (grouped) return { text: grouped, changed: true, stages: ['search_hits'] };
             const pruned = pruneLowDensityBlob(current, {
               store: getGlobalMmuStore(),
               sessionKey: opts?.sessionKey,
               refId: opts?.refId,
               toolName: opts?.toolName,
-              minChars: 2400,
+              minChars: DENSITY_MIN_CHARS,
             });
             if (pruned.changed && pruned.text.length < current.length) {
               current = pruned.text;
@@ -1935,7 +1950,11 @@ function runWireTextEngine(args: {
     const signature = `${tSlot.refId}\0${cur.length}:${origHash}`;
     const sealField = tSlot.execHeader ? 'sealedExecHeaders' : 'sealedStage2SlotKeys';
     const stage2SlotSig = tSlot.execHeader ? tapeHash64Hex(signature) : signature;
-    const alreadySealedStage2 = hasStage2SealKey(sessionKey, stage2SlotSig, sealField);
+    // Record the choice in the existing slot. Unmarked seals retain the older pruning order.
+    const groupKey = tSlot.searchOutput && cur.length >= DENSITY_MIN_CHARS && cur.length <= TOKEN_EXACT_LIMIT_CHARS
+      ? `${signature}:rg` : undefined;
+    const replayGroup = !!groupKey && hasStage2SealKey(sessionKey, groupKey);
+    const alreadySealedStage2 = replayGroup || hasStage2SealKey(sessionKey, stage2SlotSig, sealField);
     // Budget cutoff skips unsealed compression work, never sealed prefix replays.
     if (!alreadySealedStage2 && isBudgetExceeded()) {
       continue;
@@ -1958,7 +1977,7 @@ function runWireTextEngine(args: {
         continue;
       }
     }
-    const allowDensityPrune = effectiveOpts?.enableDensityPrune !== false;
+    const allowDensityPrune = !replayGroup && effectiveOpts?.enableDensityPrune !== false;
     const memoKey =
       (tSlot.execHeader || cur.length >= 64) && cur.length <= MAX_HYGIENE_BLOCK_CHARS
         ? `${stage2PolicyKey}:${allowDensityPrune ? '1' : '0'}\0${tSlot.refId}\0${tSlot.searchOutput ? 'search:' : ''}${tSlot.toolName ?? ''}\0${cur.length}:${origHash}`
@@ -1973,7 +1992,7 @@ function runWireTextEngine(args: {
       };
       let fresh = tSlot.execHeader
         ? { text: tSlot.execHeader, changed: true, stages: ['codex_exec'] }
-        : cleanToolOutputCore(cur, slotOpts);
+        : cleanToolOutputCore(cur, slotOpts, !!groupKey && !alreadySealedStage2);
       if (!fresh.changed && tSlot.searchOutput) {
         const grouped = groupSearchHits(cur);
         if (grouped) fresh = { text: grouped, changed: true, stages: ['search_hits'] };
@@ -2015,7 +2034,8 @@ function runWireTextEngine(args: {
       continue;
     }
     if (sessionKey && !alreadySealedStage2) {
-      const sealed = recordStage2SealKey(sessionKey, stage2SlotSig, sealField);
+      const key = groupKey && cleaned.stages.includes('search_hits') ? groupKey : stage2SlotSig;
+      const sealed = recordStage2SealKey(sessionKey, key, sealField);
       // A full table cannot replay another changed block on the next turn.
       if (immutablePrefix && !sealed) {
         sealLimitReached = true;
