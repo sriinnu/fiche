@@ -1,5 +1,13 @@
 // JSON payload shapes for the dashboard. Single source of truth — update here when src/dashboard.ts changes.
 
+/** Compact per-model attribution slice inside daily/hourly buckets. */
+export interface BucketModelSlice {
+  model: string;
+  requests: number;
+  saved_tokens: number;
+  saved_usd: number;
+}
+
 /** Per-day local aggregation point (Tokmeter-style timeline). */
 export interface DailySavingsPoint {
   date: string; // local YYYY-MM-DD
@@ -15,6 +23,7 @@ export interface DailySavingsPoint {
   saved_usd: number;
   cliff_saved_usd: number;
   is_today: boolean;
+  top_models?: BucketModelSlice[];
 }
 
 /** Per-hour local aggregation point for today (backing the 1D heatmap). */
@@ -32,6 +41,7 @@ export interface HourlySavingsPoint {
   saved_usd: number;
   cliff_saved_usd: number;
   is_current_hour: boolean;
+  top_models?: BucketModelSlice[];
 }
 
 /** Metadata describing the immutable daily-rollup relay state. */
@@ -40,6 +50,7 @@ export interface RollupRelayInfo {
   last_sealed_date: string | null;
   live_date: string;
   cache_hit: boolean;
+  preserved_pre_rotation_days?: number;
 }
 
 /** Per-model aggregate slice inside /proxy-stats. */

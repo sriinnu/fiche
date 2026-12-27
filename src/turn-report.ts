@@ -326,7 +326,7 @@ function computeTurnSnapshotWithCache(
       300,
       ev.system_sha8,
       ev.cache_prefix_tools_sha8,
-      { pxPrefixSha: ev.cache_prefix_sha8, model: ev.model },
+      { pxPrefixSha: ev.cache_prefix_sha8, model: ev.model, cacheCreateTokens: cc },
     );
     if (hasMeasuredBaseline) {
       if (cacheable > 0) {
@@ -382,7 +382,7 @@ function computeTurnSnapshotWithCache(
     if (warmthState && hasInput) {
       warmthState.anthropic = {
         ts: completionSec,
-        cacheable: cacheable > 0 ? cacheable : (aPrev?.cacheable ?? 0),
+        cacheable: hasMeasuredBaseline && cacheable > 0 ? cacheable : (aPrev?.cacheable ?? 0),
         prefixSha: ev.system_sha8 ?? aPrev?.prefixSha,
         toolsSha: ev.cache_prefix_tools_sha8 ?? aPrev?.toolsSha,
         pxPrefixSha: ev.cache_prefix_sha8 ?? aPrev?.pxPrefixSha,

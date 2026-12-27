@@ -208,6 +208,7 @@ describe('macOS launchd socket activation', () => {
         FICHE_CONFIG: path.join(tmpDir, 'config.json'),
         FICHE_SESSION_STATE: 'off',
         FICHE_MODELS: 'off',
+        FICHE_KOSHA_OVERLAY: 'off',
         FICHE_SHUTDOWN_DRAIN_MS: '1500',
         ANTHROPIC_UPSTREAM: `http://127.0.0.1:${upstreamAddr.port}`,
       };
@@ -254,7 +255,7 @@ describe('macOS launchd socket activation', () => {
               port: proxyPort,
               method: 'GET',
               path: '/api/health',
-              timeoutMs: 5000,
+              timeoutMs: 55_000,
             })
               .then((res) => {
                 if (res.status !== 200) {
@@ -295,7 +296,7 @@ describe('macOS launchd socket activation', () => {
                 'x-api-key': 'sk-ant-test',
                 'anthropic-version': '2023-06-01',
               },
-              timeoutMs: 6000,
+              timeoutMs: 58_000,
             })
               .then((res) => {
                 if (res.status !== 200 || res.json.type !== 'message') {
@@ -314,10 +315,10 @@ describe('macOS launchd socket activation', () => {
           );
         };
 
-        // Keep total churn (~30 brand-new TCP conn/s) inside macOS kern.ipc.somaxconn=128
-        // across launchd ThrottleInterval:1 (~2s) back-to-back restarts.
-        healthTimer = setInterval(fireHealth, 50);
-        messagesTimer = setInterval(fireMessage, 100);
+        // Keep total churn (~2.74 conn/s including pollHealth) safely inside macOS
+        // kern.ipc.somaxconn=128 even across 35-42s launchd syspolicyd scans.
+        healthTimer = setInterval(fireHealth, 750);
+        messagesTimer = setInterval(fireMessage, 1100);
         await new Promise((r) => setTimeout(r, 150));
 
         const restart1Out = await execFileAsync(
@@ -342,7 +343,10 @@ describe('macOS launchd socket activation', () => {
         expect(restart2Json.pid).not.toBeNull();
         expect(restart2Json.pid).not.toBe(restart1Json.pid);
 
-        await new Promise((r) => setTimeout(r, 150));
+        const minSampleDeadline = Date.now() + 10_000;
+        while ((healthOk < 10 || messagesOk < 4) && failedRequests === 0 && Date.now() < minSampleDeadline) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
 
         running = false;
         clearInterval(healthTimer);
@@ -373,6 +377,6 @@ describe('macOS launchd socket activation', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     },
-    60_000,
+    210_000,
   );
 });

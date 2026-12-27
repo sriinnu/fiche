@@ -19,6 +19,7 @@ import { extractFactSheetTokens } from './factsheet.js';
 import { gptTokenCount, hasLongUnbrokenBpeChunk } from './gpt-tokens.js';
 import { resetGlobalPrefixTape } from './prefix-tape.js';
 import { evaluateCliffAvoidance, isAutoCacheOpenAIModel, resolvePriceRates } from './pricing.js';
+import { evaluateRsiPolicy } from './rsi-governor.js';
 import {
   getFoldedEpisodeCertificate,
   hasAnyFoldedEpisodeId,
@@ -3687,16 +3688,24 @@ export function foldMarkovianEpisodes(args: FoldMarkovianEpisodesArgs): FoldMark
         ttlSec: effectiveTtlSec,
       });
       const cliffWins = Boolean(cliff?.crossesCliff && cliff.netSingleTurnUsd > 0);
+      const rsiPolicy = evaluateRsiPolicy(args.model, {
+        ttlSec: effectiveTtlSec,
+        promptTokensEst: runningPrompt,
+      });
+      if (rsiPolicy.ficheBustRate > 0.05 && downstreamCachedTokens > 4_000 && !cliffWins && !coalescedInWave) {
+        continue;
+      }
       if (coveringTtlSec >= 3600 && savedTok < 2000 && !cliffWins && !coalescedInWave) continue;
       let effectiveMaxPayback = computeHorizonPaybackLimit({
         turnsObserved: Math.max(1, Math.floor(args.totalMessages / 2)),
-        baseMaxPayback: 12,
+        baseMaxPayback: rsiPolicy.maxPaybackReads,
         downstreamCachedTokens,
         ttlSec: effectiveTtlSec,
         ewmaInterTurnSec: args.ewmaInterTurnSec,
         ewmaHitRatio: args.ewmaHitRatio,
         writeRate: args.writeRate ?? effectiveWriteRate,
       });
+      effectiveMaxPayback = Math.min(effectiveMaxPayback, rsiPolicy.maxPaybackReads);
       if (coveringTtlSec >= 3600 && downstreamCachedTokens >= 20_000) {
         effectiveMaxPayback = Math.min(effectiveMaxPayback, 8);
       }

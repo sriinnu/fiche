@@ -108,8 +108,8 @@ describe('per-content-class render geometry', () => {
     expect(denseImages, 'the fixture must actually collapse history').toBeGreaterThan(0);
 
     const legible = await transformAnthropicMessages({
-      body: bodyWithHistory('claude-opus-5'),
-      model: 'claude-opus-5',
+      body: bodyWithHistory('claude-fable-5'),
+      model: 'claude-fable-5',
     });
     expect(legible.applied, legible.reason).toBe(true);
 
@@ -124,13 +124,13 @@ describe('per-content-class render geometry', () => {
     // The override carries its own cols for that reason; this pins that the
     // caller's cols still wins so the guard cannot be bypassed by a profile.
     process.env[ENV] = JSON.stringify({
-      'claude-opus-5': { historyStripCols: 999, historyStyle: { font: 'jetbrains-mono-14' } },
+      'claude-fable-5': { historyStripCols: 999, historyStyle: { font: 'jetbrains-mono-14' } },
     });
-    const p = resolveGptProfile('claude-opus-5');
+    const p = resolveGptProfile('claude-fable-5');
     expect(p.historyStripCols).toBe(999);
     const r = await transformAnthropicMessages({
-      body: bodyWithHistory('claude-opus-5'),
-      model: 'claude-opus-5',
+      body: bodyWithHistory('claude-fable-5'),
+      model: 'claude-fable-5',
       options: { cols: 172 },
     });
     expect(r.applied, r.reason).toBe(true);

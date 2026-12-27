@@ -4,15 +4,16 @@ A pure native macOS 14+ AppKit + SwiftUI (`MenuBarExtra`) companion for **Fiche*
 
 ## Features
 
-- **Concept A Brand Craft Everywhere**:
-  - **Menu bar template glyph** (`FicheMenuBarIcon`): 18×18 monochrome AppKit template `NSImage` matching Fiche's Concept A silhouette (3 optical compression ribbons feeding into the microfiche aperture frame with faceted crystal core, plus paused/stopped states) paired with tabular savings (`-44% · $1.24`, `fiche`, `Paused`, `Off`).
+- **Living Color Menubar & Concept A Brand Craft Everywhere**:
+  - **Living Color `Iris+Rail` default (`23×18pt` zero-text)** (`FicheMenuBarIcon`): full-color optical aperture with dual-surface obsidian housing and dark ribbon keylines tuned for light & dark menu bars, plus a high-contrast optical cache-hit rail (`emerald ≥70%`, `cyan 35–70%`, `amber <35%` or burn state) and cliff-save micro-glint. Also supports `Color Iris`, `Mono` (18×18 template), and `Metric` (`-44% · $1.24`).
   - **Popover header mark** (`FicheLogoMark`): Full-color vector SwiftUI `Canvas` rendering of `assets/fiche-mark.svg`.
   - **App bundle icon** (`AppIcon.icns`): Multi-resolution macOS iconset (`16` through `1024`) generated from `assets/fiche-mark.svg`.
-- **5 Native Themes**: `Native` (macOS material), `Slate` (cool grey-blue), `Midnight` (obsidian indigo + SF Rounded), `Terminal` (dark monospaced), and `Editorial` (Swiss white paper + condensed type + crimson accent), persisted via `UserDefaults`.
+- **5 Native Themes**: `Editorial` (Swiss white paper + condensed type + crimson accent), `Midnight` (obsidian indigo + SF Rounded), `Native` (macOS material), `Slate` (cool grey-blue hardware), and `Terminal` (dark monospaced), persisted via `UserDefaults`.
 - **Auto-Start & Lifecycle Supervision**: Probes `http://127.0.0.1:47821/api/health` on launch. When unreachable and `autoStartDaemon` is enabled, kickstarts `~/Library/LaunchAgents/com.sriinnu.fiche.plist` via `launchctl` or spawns a detached `fiche` background daemon (`FICHE_PRICES=kosha`, `FICHE_TEXT_HYGIENE=on`) logging to `~/.fiche/daemon.{out,err}.log`.
 - **Serene Control Center Popover (360px)**:
-  - **Hero Savings Band**: 2-column typographic split (`TOKENS SAVED` & `REAL USD SAVED`) plus latest turn summary strip.
-  - **Activity**: Per-model savings breakdown (`by_model`) with `OPTICAL` / `TEXT` badges, active session rollup, and lifetime Requests / Compressed / Render Cache stats.
+  - **Hero Savings Band**: 2-column typographic split (`WEIGHTED SAVINGS` & `EST. USD SAVED` / `NET COST`), unified wallet-centric polarity grammar (`saved` green, `+$X cost` red/amber — never mixing `-59%` with `+cost`), Day-0 Kosha live overlay count (`kosha · +7 day-0`), and latest turn strip.
+  - **Unified Chronos Band (`1D · 1W · 14D · 1M · 1Y · All`)**: scale-native telemetry with perceptual `log1p` luminance, high-visibility recessed pinholes for idle slots, opposite-polarity corner contrast pips, `Tok | USD` toggle, and **Per-Day / Per-Hour Model Drilldown** inside the `1M` Inspector Loupe and footer chips (backed by immutable `daily_history[].top_models`).
+  - **Activity**: Per-model savings breakdown (`by_model`) with `OPTICAL` / `HYBRID` / `TEXT` and `RSI→TEXT` demotion badges, compact **RSI Governor** telemetry strip (cooldown, EWMA, payback cap, write/read asymmetry), active session rollup, and lifetime stats.
   - **Models**: Live model-scope toggles and **My Providers** toggles synced with `/api/models` and `/api/providers`, plus 1-click **Kosha Registry Sync** (`Sync` / `Update & Sync` + `All 21 providers` toggle reading `~/.kosha/registry.json` via `fiche models sync-kosha --apply`), grouped by provider (`Anthropic`, `Google Gemini`, `OpenAI / Codex`, `OpenAI-Compat` with collapsible long lists).
   - **Stages**: Live toggles for built-in compiler stages and discovered `~/.fiche/plugins` & `~/.agents/skills` via `/api/plugins`, with direct folder access.
   - **Control**: Theme picker, live Compression toggle, Auto-start, Start at login (`launchd`), port/poll settings, and Restart/Stop controls.

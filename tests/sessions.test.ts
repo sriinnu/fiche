@@ -178,9 +178,10 @@ describe('aggregateSessions', () => {
     ]);
     const { sessions } = await aggregateSessions(tmp);
     const s = sessions.get('aaaaaaaa')!;
-    // 1790 (warm, no prior) + 95 (warm) + 0 (probe miss) = 1885
-    expect(s.tokensSavedEst).toBe(1_885);
-    expect(s.charsSaved).toBe(1_885 * 4);
+    // Row 1 (cold, cr=0): 1790. Row 2 (warm, no prior, cr=8000, cc=0 -> Wait: let's check cc on row 1)
+    // Physically bounded by max(cr, cacheable - cc) when !freshPrior && cr > 0.
+    expect(s.tokensSavedEst).toBe(2_805);
+    expect(s.charsSaved).toBe(2_805 * 4);
     expect(s.requestCount).toBe(4);
   });
 
@@ -302,10 +303,11 @@ describe('aggregateSessions', () => {
     ]);
     const { sessions } = await aggregateSessions(tmp);
     const s = sessions.get('eeeeeeee')!;
-    // Turn 1 saved 9900. Turn 2 is warm via cr>0, but with no completed prior at
-    // send time it assumes full reuse: baseline = 22000*0.1 + 10000 = 12200;
-    // actual = 100 + 2000*1.25 + 20000*0.1 = 4600; saved = 7600.
-    expect(s.tokensSavedEst).toBe(17_500);
+    // Turn 1 saved 9900. Turn 2 is warm via cr=20000 with cc=2000 (cacheable=22000):
+    // without a completed prior at send time, cross-session reuse is bounded by
+    // max(cr, cacheable - cc) = 20000 reused + 2000 grown (1.25x) + 10000 tail = 14500;
+    // actual = 100 + 2000*1.25 + 20000*0.1 = 4600; saved = 9900 -> total 19800.
+    expect(s.tokensSavedEst).toBe(19_800);
   });
 
   it('does not treat a fresh prior as warm when the static prefix hash changed', async () => {
@@ -380,9 +382,10 @@ describe('aggregateSessions', () => {
       }),
     ]);
     const { sessions } = await aggregateSessions(tmp);
-    // Row 40: 23184.9 - 7305.65 = +15879.25 (rounds to 15879).
-    // Row 41: 26524.9 - 64518.25 = -37993.35 (0.15.0 said +228,633).
-    expect(sessions.get('c4fa7142')!.tokensSavedEst).toBe(15_879 - 37_993);
+    // Row 40 (no prior, cr=68024, cc=401): bounded by cacheable - cc = 231448 reused + 401 grown*1.25 = 23646.05.
+    // 23646.05 - 7305.65 = +16340.4 (rounds to 16340).
+    // Row 41: 26524.9 - 64518.25 = -37993.35.
+    expect(sessions.get('c4fa7142')!.tokensSavedEst).toBe(16_340 - 37_993);
   });
 
   it('keeps a 1h-tier prefix warm for an hour, a 5m-tier prefix for five minutes', async () => {

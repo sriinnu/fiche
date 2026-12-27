@@ -45,7 +45,9 @@ describe('MCP stdio framing', () => {
 
 describe('Text-only reader spellings', () => {
   it.each([
+    'claude-opus-5',
     'claude-opus-5-5',
+    'claude-opus-5-6',
     'claude-opus-5.5',
     'claude-opus-5-5@20261001',
     'anthropic.claude-sonnet-5-5-v1:0',
@@ -54,11 +56,12 @@ describe('Text-only reader spellings', () => {
     'grok-4.7',
     'gemini-4-hydrogen',
     'google/gemini-4-carbon-pro',
+    'gemini-helium',
   ])('%s stays text', (id) => {
     expect(prefersText(id, false)).toBe(true);
   });
 
-  it.each(['claude-fable-5', 'claude-opus-5', 'gemini-3-pro', 'gemini-4-argon'])('%s is not text-only', (id) => {
+  it.each(['claude-fable-5', 'claude-fable-5-2', 'gemini-3-pro', 'gemini-4-argon'])('%s is not text-only', (id) => {
     expect(prefersText(id, false)).toBe(false);
   });
 });

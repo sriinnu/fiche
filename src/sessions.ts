@@ -340,7 +340,7 @@ export async function aggregateSessions(
         CACHE_TTL_SEC,
         prefixSha,
         ev.cache_prefix_tools_sha8,
-        { pxPrefixSha: ev.cache_prefix_sha8, model: ev.model },
+        { pxPrefixSha: ev.cache_prefix_sha8, model: ev.model, cacheCreateTokens: cc },
       );
       const readRate = anthropicReadRate(ev.model);
       const writeRate = anthropicWriteRate5m(ev.model);
@@ -380,7 +380,7 @@ export async function aggregateSessions(
         CACHE_TTL_SEC,
         ev.system_sha8,
         ev.cache_prefix_tools_sha8,
-        { pxPrefixSha: ev.cache_prefix_sha8, model: ev.model },
+        { pxPrefixSha: ev.cache_prefix_sha8, model: ev.model, cacheCreateTokens: cc },
       );
       let tokensSaved: number;
       if (warm && cr === 0) {
@@ -409,12 +409,13 @@ export async function aggregateSessions(
     // Record this completed row's prefix for later warmth/split decisions.
     // Carry prior cacheable when this row had no probe.
     if (haveUsage && !isGoogle && !isOpenAI) {
-      const cacheable = ev.baseline_cacheable_tokens ?? 0;
+      const probeOkWarm = ev.baseline_probe_status === 'ok' || ev.baseline_probe_status === undefined;
+      const cacheable = probeOkWarm ? (ev.baseline_cacheable_tokens ?? 0) : 0;
       const prefixSha = ev.system_sha8;
       const prev = warmth.get(id);
       warmth.set(id, {
         ts: completionSec,
-        cacheable: cacheable > 0 ? cacheable : (prev?.cacheable ?? 0),
+        cacheable: probeOkWarm && cacheable > 0 ? cacheable : (prev?.cacheable ?? 0),
         prefixSha: prefixSha ?? prev?.prefixSha,
         toolsSha: ev.cache_prefix_tools_sha8 ?? prev?.toolsSha,
         pxPrefixSha: ev.cache_prefix_sha8 ?? prev?.pxPrefixSha,

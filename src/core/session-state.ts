@@ -881,6 +881,12 @@ export function hasStage2SealKey(
   return sessions.get(sessionKey)?.[field]?.has(slotKey) ?? false;
 }
 
+export function hasAnySealedStage2Key(sessionKey: string | undefined): boolean {
+  if (!sessionKey) return false;
+  const rec = sessions.get(sessionKey);
+  return Boolean(rec?.sealedStage2SlotKeys?.size || rec?.sealedExecHeaders?.size);
+}
+
 export function removeStage2SealKeys(
   sessionKey: string | undefined,
   slotKeys: readonly string[],
@@ -1416,6 +1422,16 @@ export function priorResponsesInput(
   if (prior) return prior.wire === 'openai_responses' ? prior.inbound : undefined;
   // After restart the last output may have passed through at an older limit.
   // Replay known rewrites, but wait for a verified append before adding any.
+  if (rec?.sealedStage2SlotKeys?.size || rec?.sealedExecHeaders?.size) return 'unverified';
+}
+
+export function priorChatInput(
+  sessionKey: string,
+  threadKey = sessionKey,
+): PrefixFingerprint | 'unverified' | undefined {
+  const rec = sessions.get(sessionKey);
+  const prior = rec?.prefixLedger?.get(threadKey);
+  if (prior) return prior.wire === 'openai_chat' ? prior.inbound : undefined;
   if (rec?.sealedStage2SlotKeys?.size || rec?.sealedExecHeaders?.size) return 'unverified';
 }
 

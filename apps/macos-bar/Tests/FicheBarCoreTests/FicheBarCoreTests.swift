@@ -288,8 +288,85 @@ final class FicheBarCoreTests: XCTestCase {
         XCTAssertEqual(Fmt.savingsPct(25), "25% saved")
         XCTAssertEqual(Fmt.savingsPct(-122), "+122% cost")
         XCTAssertEqual(Fmt.savingsUsd(0.45), "$0.45 saved")
-        XCTAssertEqual(Fmt.savingsUsd(-81.6), "$81.60 cost")
-        XCTAssertEqual(Fmt.savingsUsd(-123.4), "$123.4 cost")
+        XCTAssertEqual(Fmt.savingsUsd(-81.6), "+$81.60 cost")
+        XCTAssertEqual(Fmt.savingsUsd(-123.4), "+$123.4 cost")
+    }
+
+    func testPerceptualIntensityAndConsistentCostPrefix() {
+        XCTAssertEqual(Fmt.perceptualIntensity(magnitude: 0, maxMagnitude: 100), 0)
+        XCTAssertEqual(Fmt.perceptualIntensity(magnitude: -5, maxMagnitude: 100), 0)
+        XCTAssertEqual(Fmt.perceptualIntensity(magnitude: .nan, maxMagnitude: 100), 0)
+        XCTAssertEqual(Fmt.perceptualIntensity(magnitude: 100, maxMagnitude: 100), 1.0, accuracy: 1e-9)
+        let mid = Fmt.perceptualIntensity(magnitude: 10, maxMagnitude: 100)
+        XCTAssertGreaterThan(mid, 0.5)
+        XCTAssertLessThan(mid, 0.6)
+        XCTAssertGreaterThan(
+            Fmt.perceptualIntensity(magnitude: 50, maxMagnitude: 100),
+            mid
+        )
+        XCTAssertTrue(Fmt.savingsTokens(-42).hasPrefix("+"))
+        XCTAssertTrue(Fmt.savingsPct(-12).hasPrefix("+"))
+        XCTAssertTrue(Fmt.savingsUsd(-1.25).hasPrefix("+"))
+    }
+
+    func testHealthOverlayBucketModelsAndRsiModelsDecode() throws {
+        let healthJson = """
+        {
+          "ok": true,
+          "price_mode": "kosha",
+          "runtime_overlay": {
+            "snapshot": "kosha schema 1",
+            "added_models": 7,
+            "updated_models": 5
+          }
+        }
+        """
+        let health = try JSONDecoder().decode(HealthResponse.self, from: Data(healthJson.utf8))
+        XCTAssertEqual(health.runtimeOverlay?.addedModels, 7)
+        XCTAssertEqual(health.runtimeOverlay?.updatedModels, 5)
+
+        let statsJson = """
+        {
+          "daily_history": [
+            {
+              "date": "2026-12-27",
+              "requests": 10,
+              "saved_tokens": -32225,
+              "saved_usd": 0.62,
+              "top_models": [
+                {"model": "claude-opus-5-6", "requests": 6, "saved_tokens": -40000, "saved_usd": -0.35},
+                {"model": "gemini-4-argon-high", "requests": 4, "saved_tokens": 7775, "saved_usd": 0.97}
+              ]
+            }
+          ],
+          "rsi_governor": {
+            "tracked_models": 19,
+            "demoted_models": 1,
+            "models": [
+              {
+                "model": "claude-opus-5-6",
+                "turns": 40,
+                "imaged_turns": 15,
+                "fiche_bust_rate": 0.08,
+                "ewma_weighted_saved": -1200,
+                "cusum_negative_wtd": 0.41,
+                "optical_demoted": true,
+                "demoted_until_ms": 1800000000000,
+                "demote_reason": "negative roi",
+                "write_read_asymmetry": 40,
+                "max_payback_reads": 4,
+                "freeze_warm_prefix": true
+              }
+            ]
+          }
+        }
+        """
+        let stats = try JSONDecoder().decode(ProxyStatsResponse.self, from: Data(statsJson.utf8))
+        XCTAssertEqual(stats.dailyHistory.first?.topModels.count, 2)
+        XCTAssertEqual(stats.dailyHistory.first?.topModels.first?.model, "claude-opus-5-6")
+        XCTAssertEqual(stats.rsiGovernor?.models.first?.opticalDemoted, true)
+        XCTAssertEqual(stats.rsiGovernor?.models.first?.writeReadAsymmetry, 40)
+        XCTAssertEqual(stats.rsiGovernor?.models.first?.maxPaybackReads, 4)
     }
 
     func testProxyStatsDecodesHourlyTodayDailyHistoryAndRollupRelay() throws {
@@ -348,5 +425,47 @@ final class FicheBarCoreTests: XCTestCase {
         XCTAssertEqual(decoded.rollupRelay?.sealedDays, 14)
         XCTAssertEqual(decoded.rollupRelay?.lastSealedDate, "2026-11-29")
         XCTAssertEqual(decoded.rollupRelay?.cacheHit, true)
+    }
+
+    func testMenuBarStyleIrisHealthAndRsiGovernorDecoding() throws {
+        XCTAssertEqual(MenuBarStyle.colorIrisRail.showsText, false)
+        XCTAssertEqual(MenuBarStyle.colorIris.showsText, false)
+        XCTAssertEqual(MenuBarStyle.monochrome.showsText, false)
+        XCTAssertEqual(MenuBarStyle.compactMetric.showsText, true)
+
+        let json = """
+        {
+          "requests": 20,
+          "compressed_requests": 10,
+          "saved_input_tokens": -5000,
+          "today": {
+            "date": "2026-12-27",
+            "requests": 10,
+            "compressed": 8,
+            "imaged": 0,
+            "text_compressed": 8,
+            "baseline_input_weighted": 10000,
+            "actual_input_weighted": 15000,
+            "saved_tokens": -5000,
+            "raw_saved_tokens": 2000,
+            "saved_pct": -50.0,
+            "saved_usd": -0.02,
+            "cliff_saved_usd": 0,
+            "is_today": true
+          },
+          "rsi_governor": {
+            "tracked_models": 5,
+            "demoted_models": 1
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ProxyStatsResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.rsiGovernor?.trackedModels, 5)
+        XCTAssertEqual(decoded.rsiGovernor?.demotedModels, 1)
+        XCTAssertEqual(decoded.irisHealthState(phase: .live), .warmingOrBurn)
+        XCTAssertEqual(decoded.irisHealthState(phase: .live, cliffGlintActive: true), .cliffGlint)
+        XCTAssertEqual(decoded.irisHealthState(phase: .paused), .paused)
+        XCTAssertEqual(decoded.irisHealthState(phase: .stopped), .stopped)
+        XCTAssertTrue(decoded.menuBarSummary.contains("RSI Governor: 1 model demoted to text."))
     }
 }

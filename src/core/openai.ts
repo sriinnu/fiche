@@ -2118,6 +2118,7 @@ export async function transformOpenAIChatCompletions(
         rawBodyBytes: body.byteLength,
         nativeImageBytes: chatNativeImageBytes,
         sessionKey: chatSessionKey,
+        threadKey: earlyFirstUser ? await sha8(earlyFirstUser) : undefined,
         firstUserText: earlyFirstUser,
         sessionCacheCold: sessionState.cold,
         circuitBreakerState: chatBreakerState,

@@ -1319,11 +1319,10 @@ describe('baseline warmth: cache_read or a fresh same-prefix prior', () => {
     const overlap = recent.recent.at(-1)!;
     expect(overlap.cache_read).toBe(20000);
     expect(overlap.actual_input).toBe(4600);
-    // Warm via cr>0, but no completed prior was available at send time, so the
-    // text baseline assumes full reuse instead of using the overlapping prior:
-    // 22000×0.1 + 10000 tail = 12200.
-    expect(overlap.baseline_input).toBe(12200);
-    expect(overlap.session_saved_so_far_delta).toBe(7600);
+    // Warm via cr=20000, cc=2000, cacheable=22000 with no completed prior at send time:
+    // reused = max(20000, 22000 - 2000) = 20000; grown = 2000*1.25 = 2500; tail = 10000 -> 14500.
+    expect(overlap.baseline_input).toBe(14500);
+    expect(overlap.session_saved_so_far_delta).toBe(9900);
   });
 
   it('prices text cold when cache_read=0 even if the static prefix hash changed inside the old TTL window', async () => {

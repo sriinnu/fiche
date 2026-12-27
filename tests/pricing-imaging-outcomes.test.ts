@@ -154,7 +154,7 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
 
   it('keeps readerTier, prefersText, readerDecision, and shouldImageModel in strict agreement', () => {
     delete process.env.FICHE_FORCE_IMAGES;
-    const unmeasuredOrWeak = ['claude-sonnet-5', 'gpt-6.1-terra', 'gpt-6-luna', 'mystery-vendor-x1'];
+    const unmeasuredOrWeak = ['gpt-6.1-terra', 'gpt-6-luna', 'mystery-vendor-x1'];
     for (const m of unmeasuredOrWeak) {
       expect(readerTier(m), m).toBe('text');
       expect(prefersText(m), m).toBe(true);
@@ -164,12 +164,15 @@ describe('E2 pricing honesty, E3 single imaging gate & health, E8 explicit outco
       expect(dec.image, m).toBe(false);
       expect(dec.reason, m).toBe('unmeasured_reader');
     }
-    // Measured strong readers (including opt-in claude-opus-5) image when allowed; opted-out models do not.
+    // Fail-closed Claude 5.x+ stays text unless explicitly calibrated.
+    expect(imagingDecision('claude-sonnet-5', true).reason).toBe('text_only_reader');
+    expect(imagingDecision('claude-opus-5', true).reason).toBe('text_only_reader');
+    // Measured strong readers image when allowed; opted-out models do not.
     expect(readerTier('claude-fable-5')).toBe('image');
     expect(shouldImageModel('claude-fable-5', true)).toBe(true);
     expect(shouldImageModel('claude-fable-5', false)).toBe(false);
     expect(shouldImageModel('claude-opus-5', false)).toBe(false);
-    expect(shouldImageModel('claude-opus-5', true)).toBe(true);
+    expect(shouldImageModel('claude-opus-5', true)).toBe(false);
     expect(imagingDecision('claude-fable-5', false).reason).toBe('not_in_scope');
   });
 

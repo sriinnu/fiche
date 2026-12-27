@@ -11,6 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var cancellables: Set<AnyCancellable> = []
     private var localEventMonitor: Any?
     private var globalEventMonitor: Any?
+    private var lastCliffAvoidedEvents: Int = 0
+    private var cliffGlintActive: Bool = false
+    private var cliffGlintGeneration: Int = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let dir = Self.snapshotDirArgument() {
@@ -71,10 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.statusItem = item
         updateStatusItemDisplay(controller: controller)
 
-        Publishers.CombineLatest(controller.$phase, controller.$stats)
+        Publishers.CombineLatest4(controller.$phase, controller.$stats, controller.$lastTurn, controller.$menuBarStyle)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak controller] _, _ in
+            .sink { [weak self, weak controller] _, stats, _, _ in
                 guard let self, let controller else { return }
+                let cliffNow = stats?.cliffAvoidedEvents ?? 0
+                if controller.phase == .live && cliffNow > self.lastCliffAvoidedEvents && self.lastCliffAvoidedEvents > 0 {
+                    self.triggerCliffGlint(controller: controller)
+                }
+                self.lastCliffAvoidedEvents = cliffNow
                 self.updateStatusItemDisplay(controller: controller)
             }
             .store(in: &cancellables)
@@ -87,11 +95,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .store(in: &cancellables)
     }
 
+    private func triggerCliffGlint(controller: DaemonController) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        cliffGlintGeneration &+= 1
+        let gen = cliffGlintGeneration
+        cliffGlintActive = true
+        updateStatusItemDisplay(controller: controller)
+        Task { @MainActor [weak self, weak controller] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard let self, let controller, self.cliffGlintGeneration == gen else { return }
+            self.cliffGlintActive = false
+            self.updateStatusItemDisplay(controller: controller)
+        }
+    }
+
     private func updateStatusItemDisplay(controller: DaemonController) {
         guard let button = statusItem?.button else { return }
         let display = Self.menuBarDisplay(phase: controller.phase, stats: controller.stats)
-        button.image = FicheMenuBarIcon.makeTemplateImage(phase: controller.phase)
-        button.title = display.text
+        let style = controller.menuBarStyle
+        let irisState = controller.stats?.irisHealthState(
+            phase: controller.phase,
+            cliffGlintActive: cliffGlintActive
+        ) ?? {
+            switch controller.phase {
+            case .stopped: return .stopped
+            case .starting: return .starting
+            case .paused: return .paused
+            case .live: return .saving
+            }
+        }()
+        let cacheHitRatio: Double? = {
+            if let pct = controller.lastTurn?.lastTurn?.cacheHitPct {
+                return pct / 100.0
+            }
+            if let pct = controller.stats?.renderCache?.hitRatePct {
+                return pct / 100.0
+            }
+            return nil
+        }()
+
+        switch style {
+        case .colorIrisRail:
+            button.image = FicheMenuBarIcon.makeColorIrisImage(state: irisState, cacheHitRatio: cacheHitRatio, showRail: true)
+            button.title = ""
+            button.imagePosition = .imageOnly
+            statusItem?.length = NSStatusItem.variableLength
+        case .colorIris:
+            button.image = FicheMenuBarIcon.makeColorIrisImage(state: irisState, cacheHitRatio: cacheHitRatio, showRail: false)
+            button.title = ""
+            button.imagePosition = .imageOnly
+            statusItem?.length = NSStatusItem.squareLength
+        case .monochrome:
+            button.image = FicheMenuBarIcon.makeTemplateImage(phase: controller.phase)
+            button.title = ""
+            button.imagePosition = .imageOnly
+            statusItem?.length = NSStatusItem.squareLength
+        case .compactMetric:
+            button.image = FicheMenuBarIcon.makeColorIrisImage(state: irisState, cacheHitRatio: cacheHitRatio, showRail: false)
+            button.title = display.text
+            button.imagePosition = .imageLeading
+            statusItem?.length = NSStatusItem.variableLength
+        }
         button.setAccessibilityLabel(display.accessibilityText)
         button.toolTip = display.accessibilityText
     }
@@ -284,12 +348,119 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ) {
             try? aboutData.write(to: dir.appendingPathComponent("about-editorial.png"))
         }
+
+        // Menu bar icon contrast showcase (light & dark strips)
+        let menuBarStrip = VStack(alignment: .leading, spacing: 14) {
+            ForEach([("Light Menu Bar", Color(white: 0.94), Color.black), ("Dark Menu Bar", Color(white: 0.11), Color.white)], id: \.0) { title, bg, fg in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title).font(.caption.weight(.semibold)).foregroundStyle(fg.opacity(0.75))
+                    HStack(spacing: 14) {
+                        ForEach([
+                            ("Save+Rail", FicheMenuBarIcon.makeColorIrisImage(state: .saving, cacheHitRatio: 0.88, showRail: true)),
+                            ("Burn+Rail", FicheMenuBarIcon.makeColorIrisImage(state: .warmingOrBurn, cacheHitRatio: 0.28, showRail: true)),
+                            ("Cliff", FicheMenuBarIcon.makeColorIrisImage(state: .cliffGlint, cacheHitRatio: 0.95, showRail: true)),
+                            ("Iris", FicheMenuBarIcon.makeColorIrisImage(state: .saving, cacheHitRatio: nil, showRail: false)),
+                            ("Paused", FicheMenuBarIcon.makeColorIrisImage(state: .paused, cacheHitRatio: 0.72, showRail: true)),
+                            ("Stopped", FicheMenuBarIcon.makeColorIrisImage(state: .stopped, cacheHitRatio: nil, showRail: true)),
+                        ], id: \.0) { label, nsImg in
+                            VStack(spacing: 3) {
+                                Image(nsImage: nsImg)
+                                    .interpolation(.high)
+                                Text(label).font(.system(size: 9)).foregroundStyle(fg.opacity(0.7))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(bg))
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(white: 0.5))
+        if let barData = renderRetinaPNG(
+            rootView: menuBarStrip,
+            width: 380,
+            minHeight: 160,
+            appearanceName: .aqua
+        ) {
+            try? barData.write(to: dir.appendingPathComponent("menubar-icons.png"))
+        }
+
+        // Scale-adaptive Chronos showcase across 1D / 1W / 14D / 1M (with pinned drilldown Loupe) / 1Y
+        let previewStats = DaemonController.previewSample(theme: .editorial).stats
+        let edTheme = Theme.of(.editorial)
+        let mnTheme = Theme.of(.midnight)
+        let pinnedMixedDate = previewStats?.dailyHistory.first(where: { $0.savedTokens < 0 && $0.savedUsd > 0 })?.date
+        let chronosStrip = HStack(alignment: .top, spacing: 14) {
+            ForEach([("Editorial (Light)", edTheme), ("Midnight (Dark)", mnTheme)], id: \.0) { colTitle, t in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(colTitle.uppercased())
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(t.secondaryText)
+                        .padding(.horizontal, 4)
+                    ForEach([HeatmapRange.day, .week, .fourteenDays, .month, .year]) { r in
+                        SavingsHeatmapView(
+                            stats: previewStats,
+                            range: .constant(r),
+                            metric: .constant(.tokens),
+                            theme: t,
+                            initialPinnedCellId: r == .month ? pinnedMixedDate : nil
+                        )
+                        .background(
+                            t.surface == .clear ? t.ground : t.surface,
+                            in: RoundedRectangle(cornerRadius: max(6, t.cardCornerRadius), style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: max(6, t.cardCornerRadius), style: .continuous)
+                                .strokeBorder(t.hairline, lineWidth: 0.75)
+                        )
+                    }
+                }
+                .padding(12)
+                .frame(width: 356)
+                .themed(t)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(Color(white: 0.45))
+        if let modesData = renderRetinaPNG(
+            rootView: chronosStrip,
+            width: 754,
+            minHeight: 740,
+            maxHeight: 980,
+            appearanceName: .aqua
+        ) {
+            try? modesData.write(to: dir.appendingPathComponent("chronos-modes.png"))
+        }
+
+        // Side-by-side full popover showcase (Editorial Light + Midnight Dark)
+        let pairView = HStack(alignment: .top, spacing: 16) {
+            PopoverView(controller: DaemonController.previewSample(theme: .editorial, tab: .activity), initialTab: .activity)
+                .frame(width: 360)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            PopoverView(controller: DaemonController.previewSample(theme: .midnight, tab: .activity), initialTab: .activity)
+                .frame(width: 360)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .padding(16)
+        .background(Color(white: 0.35))
+        if let pairData = renderRetinaPNG(
+            rootView: pairView,
+            width: 768,
+            minHeight: 680,
+            appearanceName: .aqua
+        ) {
+            try? pairData.write(to: dir.appendingPathComponent("editorial-midnight-pair.png"))
+        }
     }
 
     private static func renderRetinaPNG<Content: View>(
         rootView: Content,
         width: CGFloat,
         minHeight: CGFloat = 500,
+        maxHeight: CGFloat = 760,
         appearanceName: NSAppearance.Name
     ) -> Data? {
         let appearance = NSAppearance(named: appearanceName)
@@ -297,7 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hosting.appearance = appearance
 
         let window = NSWindow(
-            contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: 860),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: max(860, maxHeight + 80)),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -308,10 +479,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         var fitHeight: CGFloat = 620
         appearance?.performAsCurrentDrawingAppearance {
-            hosting.frame = NSRect(origin: .zero, size: CGSize(width: width, height: 860))
+            hosting.frame = NSRect(origin: .zero, size: CGSize(width: width, height: max(860, maxHeight + 80)))
             hosting.layoutSubtreeIfNeeded()
             let fitting = hosting.fittingSize
-            fitHeight = max(minHeight, min(ceil(fitting.height), 760))
+            fitHeight = max(minHeight, min(ceil(fitting.height), maxHeight))
             hosting.frame = NSRect(origin: .zero, size: CGSize(width: width, height: fitHeight))
             window.setContentSize(CGSize(width: width, height: fitHeight))
             hosting.layoutSubtreeIfNeeded()

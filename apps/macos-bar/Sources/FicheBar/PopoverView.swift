@@ -31,6 +31,7 @@ enum DailyChartMetric: String, CaseIterable, Identifiable {
 enum HeatmapRange: String, CaseIterable, Identifiable {
     case day = "1D"
     case week = "1W"
+    case fourteenDays = "14D"
     case month = "1M"
     case year = "1Y"
     case all = "All"
@@ -637,9 +638,17 @@ struct PopoverView: View {
         let pctColor = savedPct >= 0.5 ? theme.live : (savedPct <= -0.5 ? negColor : theme.secondaryText)
         let weightedTooltip = "Cache-weighted savings use each model’s input and cache prices. Raw tokens count the input removed before cache discounts."
 
-        let usdTooltip: String = cliffUsd > 0
-            ? "Estimated USD saved (\(controller.heroScope.rawValue)) using \(controller.priceMode) pricing (includes \(Fmt.usd(cliffUsd)) context-cliff avoidance)."
-            : "Estimated USD saved (\(controller.heroScope.rawValue)) across weighted input & cache pricing (\(controller.priceMode) snapshot)."
+        let overlay = controller.health?.runtimeOverlay
+        let overlayActive = (overlay?.addedModels ?? 0) + (overlay?.updatedModels ?? 0) > 0
+        let usdTooltip: String = {
+            var base: String = cliffUsd > 0
+                ? "Estimated USD saved (\(controller.heroScope.rawValue)) using \(controller.priceMode) pricing (includes \(Fmt.usd(cliffUsd)) context-cliff avoidance)."
+                : "Estimated USD saved (\(controller.heroScope.rawValue)) across weighted input & cache pricing (\(controller.priceMode) snapshot)."
+            if let overlay, overlayActive {
+                base += " Live Kosha Day-0 overlay active: +\(overlay.addedModels) added, \(overlay.updatedModels) updated from ~/.kosha/registry.json."
+            }
+            return base
+        }()
 
         let ratioTooltip = baseTokens > 0
             ? String(format: "Weighted input was %.2f tokens before compression and %.2f after.", baseTokens, actualTokens)
@@ -701,20 +710,24 @@ struct PopoverView: View {
                         }
                     }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(isTokenOverhead ? Fmt.signedTokenDelta(savedTokens) : Fmt.tokens(savedTokens))
-                            .font(.system(size: 22, weight: theme.bigNumberWeight, design: theme.fontDesign))
+                            .font(.system(size: theme.layout == .instrumentation ? 20 : 22, weight: theme.bigNumberWeight, design: theme.fontDesign))
                             .fontWidth(theme.fontWidth)
                             .foregroundStyle(isTokenOverhead ? negColor : theme.primaryText)
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
                             .contentTransition(.numericText())
 
                         if abs(savedPct) >= 1 {
-                            Text(savedPct < 0 ? "\(Fmt.signedPctDelta(savedPct)) cost" : Fmt.signedPctDelta(savedPct))
-                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(Fmt.savingsPct(savedPct))
+                                .font(.system(size: theme.layout == .instrumentation ? 8.5 : 9.5, weight: .semibold))
                                 .monospacedDigit()
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(pctColor)
-                                .padding(.horizontal, 5)
+                                .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1.5)
                                 .background(
                                     pctColor.opacity(0.12),
@@ -724,6 +737,7 @@ struct PopoverView: View {
                                     RoundedRectangle(cornerRadius: theme.badgeRadius, style: .continuous)
                                         .strokeBorder(pctColor.opacity(0.30), lineWidth: 0.5)
                                 )
+                                .layoutPriority(1)
                         }
                     }
 
@@ -768,7 +782,7 @@ struct PopoverView: View {
                             .foregroundStyle(theme.secondaryText)
                             .contentTransition(.numericText())
                     } else {
-                        Text(Fmt.usd(abs(savedUsd)))
+                        Text(isUsdCost ? "+\(Fmt.usd(abs(savedUsd)))" : Fmt.usd(savedUsd))
                             .lineLimit(1)
                             .minimumScaleFactor(0.82)
                             .font(.system(size: 22, weight: theme.bigNumberWeight, design: theme.fontDesign))
@@ -778,15 +792,17 @@ struct PopoverView: View {
                             .contentTransition(.numericText())
                     }
 
-                    Text(
-                        allUnpriced
-                            ? "\(unpricedReqCount) unpriced req"
-                            : (cliffUsd > 0
-                                ? "\(controller.priceMode) · cliff +\(Fmt.usd(cliffUsd))"
-                                : (!isToday && unpricedReqCount > 0
-                                    ? "\(controller.priceMode) · \(unpricedReqCount) unpriced"
-                                    : (isUsdCost ? "\(controller.priceMode) · overhead" : "\(controller.priceMode) pricing")))
-                    )
+                    let priceModeSubtitle: String = {
+                        if allUnpriced { return "\(unpricedReqCount) unpriced req" }
+                        if cliffUsd > 0 { return "\(controller.priceMode) · cliff +\(Fmt.usd(cliffUsd))" }
+                        if !isToday && unpricedReqCount > 0 { return "\(controller.priceMode) · \(unpricedReqCount) unpriced" }
+                        if isUsdCost { return "\(controller.priceMode) · overhead" }
+                        if let overlay, overlay.addedModels > 0 {
+                            return "\(controller.priceMode) · +\(overlay.addedModels) day-0"
+                        }
+                        return "\(controller.priceMode) pricing"
+                    }()
+                    Text(priceModeSubtitle)
                     .font(.system(size: theme.layout == .instrumentation ? 9.5 : 10.5))
                     .foregroundStyle(theme.secondaryText)
                     .monospacedDigit()
@@ -872,24 +888,27 @@ struct PopoverView: View {
                         .minimumScaleFactor(0.90)
                         .layoutPriority(0.9)
 
-                    if !missingInput, abs(turn.savedTokens) >= 0.5 {
-                        Text("· \(Fmt.signedTokenDelta(turn.savedTokens)) raw")
+                    if missingInput {
+                        Text("· input usage unavailable")
+                            .lineLimit(1)
+                    } else if let weighted = turn.weightedSavedTokens, weighted != 0 {
+                        Text(weighted > 0
+                            ? "· \(Fmt.tokens(weighted)) wtd"
+                            : "· +\(Fmt.tokens(abs(weighted))) cost")
+                            .foregroundStyle(weighted < 0 ? negColor : theme.secondaryText)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    } else if abs(turn.savedTokens) >= 0.5 {
+                        Text(turn.savedTokens > 0
+                            ? "· \(Fmt.tokens(turn.savedTokens)) raw"
+                            : "· +\(Fmt.tokens(abs(turn.savedTokens))) raw")
                             .foregroundStyle(
                                 turn.savedTokens < -0.5
                                     ? negColor
                                     : (theme.layout == .editorial ? theme.secondaryText : theme.primaryText)
                             )
+                            .lineLimit(1)
                             .layoutPriority(1)
-                    }
-
-                    if missingInput {
-                        Text("· input usage unavailable")
-                            .lineLimit(1)
-                    } else if let weighted = turn.weightedSavedTokens, weighted != 0 {
-                        Text("· \(Fmt.signedTokenDelta(weighted)) weighted")
-                            .foregroundStyle(weighted < 0 ? negColor : theme.secondaryText)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
                     } else {
                         Text("· \(turn.stageSummary)")
                             .lineLimit(1)
@@ -902,9 +921,9 @@ struct PopoverView: View {
                 Spacer(minLength: 4)
 
                 if !missingInput, abs(turn.savedUsd) > 0 {
-                    Text(turn.savedUsd < 0 ? "\(Fmt.usd(abs(turn.savedUsd))) cost" : Fmt.usd(turn.savedUsd))
+                    Text(Fmt.savingsUsd(turn.savedUsd))
                         .font(.system(size: stripFontSize, weight: .medium))
-                        .foregroundStyle(turn.savedUsd < 0 ? negColor : theme.secondaryText)
+                        .foregroundStyle(turn.savedUsd < 0 ? negColor : theme.live)
                         .monospacedDigit()
                         .layoutPriority(1)
                 }
@@ -1177,30 +1196,19 @@ struct PopoverView: View {
 
     private func activityTab(theme: Theme) -> some View {
         let modelRows = controller.sortedByModelStats
-        let maxModelSaved = max(modelRows.map { $0.stats.savedInputTokens }.max() ?? 0, 1)
+        let maxModelMagnitude = max(modelRows.map { abs($0.stats.savedInputTokens) }.max() ?? 0, 1)
         let stats = controller.stats
-        let dailyPoints = stats?.daily ?? []
+        let chronosTrailing: String? = {
+            if let sealed = stats?.rollupRelay?.sealedDays, sealed > 0 {
+                return "Relay · \(sealed)d sealed"
+            }
+            return stats?.today != nil ? "Today live" : nil
+        }()
 
         return VStack(alignment: .leading, spacing: 0) {
             SectionHeader(
-                title: "Daily (14d)",
-                trailing: dailyPoints.last(where: { $0.isToday }) != nil ? "Today live" : nil
-            )
-
-            Band {
-                DailySavingsChartView(
-                    points: dailyPoints,
-                    metric: $controller.dailyMetric,
-                    theme: theme
-                )
-            }
-
-            let heatmapTrailing = (stats?.rollupRelay?.sealedDays ?? 0) > 0
-                ? "Relay · \(stats?.rollupRelay?.sealedDays ?? 0)d sealed"
-                : nil
-            SectionHeader(
-                title: "Heatmap",
-                trailing: heatmapTrailing
+                title: "Chronos",
+                trailing: chronosTrailing
             )
 
             Band {
@@ -1274,9 +1282,82 @@ struct PopoverView: View {
                         activityModelRow(
                             model: row.model,
                             stats: row.stats,
-                            maxSavedTokens: maxModelSaved,
+                            maxSavedTokens: maxModelMagnitude,
                             theme: theme
                         )
+                    }
+                }
+            }
+
+            if let rsi = stats?.rsiGovernor, rsi.trackedModels > 0 {
+                let demoted = rsi.models.filter(\.opticalDemoted)
+                let guardedCount = rsi.models.filter(\.freezeWarmPrefix).count
+                SectionHeader(
+                    title: "RSI Governor",
+                    trailing: "\(rsi.trackedModels) tracked · \(rsi.demotedModels) demoted"
+                )
+                Band {
+                    if demoted.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("All optical tiers healthy")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(theme.live)
+                            Spacer()
+                            if guardedCount > 0 {
+                                Text("\(guardedCount) prefix-guarded")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(theme.secondaryText)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                    } else {
+                        ForEach(Array(demoted.prefix(3).enumerated()), id: \.element.id) { idx, m in
+                            if idx > 0 { Hairline(inset: 14) }
+                            let hrsLeft: String = {
+                                guard let until = m.demotedUntilMs else { return "cooldown" }
+                                let rem = max(0, (until - Date().timeIntervalSince1970 * 1000) / 3_600_000)
+                                return rem >= 1 ? "\(Int(rem.rounded()))h left" : "<1h left"
+                            }()
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 5) {
+                                        Text(Fmt.compactModelName(m.model))
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(theme.primaryText)
+                                            .lineLimit(1)
+                                        Text("RSI→TEXT")
+                                            .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(lossColor(theme: theme))
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(lossColor(theme: theme).opacity(0.14), in: RoundedRectangle(cornerRadius: 2.5))
+                                    }
+                                    Text("EWMA \(Fmt.savingsTokens(m.ewmaWeightedSaved)) · cap \(m.maxPaybackReads)r · \(hrsLeft)")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(theme.secondaryText)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Text(m.writeReadAsymmetry.map { "\(Int($0.rounded()))× w/r" } ?? "")
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(theme.tertiaryText)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .help(m.demoteReason ?? "Automatically demoted to text-only hygiene by RSI Governor.")
+                        }
+                        if guardedCount > 0 {
+                            Hairline(inset: 14)
+                            HStack {
+                                Text("Warm-prefix freeze active on \(guardedCount) high-asymmetry models")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(theme.tertiaryText)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 5)
+                        }
                     }
                 }
             }
@@ -1311,17 +1392,26 @@ struct PopoverView: View {
                                 .foregroundStyle(theme.secondaryText)
                         } else {
                             VStack(alignment: .trailing, spacing: 1) {
-                                let raw = Fmt.signedTokenDelta(session.savedTokens)
-                                let weighted = session.weightedSavedTokens.map { " · \(Fmt.signedTokenDelta($0)) weighted" } ?? ""
-                                Text("\(raw) raw\(weighted)")
-                                    .font(.subheadline.weight(.semibold))
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                    .foregroundStyle(session.savedTokens < 0 ? lossColor(theme: theme) : theme.primaryText)
+                                HStack(spacing: 4) {
+                                    Text(session.savedTokens >= 0
+                                        ? "\(Fmt.tokens(session.savedTokens)) raw cut"
+                                        : "+\(Fmt.tokens(abs(session.savedTokens))) raw")
+                                        .foregroundStyle(session.savedTokens < 0 ? lossColor(theme: theme) : theme.primaryText)
+                                    if let wtd = session.weightedSavedTokens, wtd != 0 {
+                                        Text("·")
+                                            .foregroundStyle(theme.tertiaryText)
+                                        Text(Fmt.savingsTokens(wtd))
+                                            .foregroundStyle(wtd < 0 ? lossColor(theme: theme) : theme.secondaryText)
+                                    }
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+
                                 Text(Fmt.savingsUsd(session.savedUsd))
                                     .font(.caption)
-                                    .foregroundStyle(session.savedUsd < 0 ? lossColor(theme: theme) : theme.secondaryText)
+                                    .foregroundStyle(session.savedUsd < 0 ? lossColor(theme: theme) : (session.savedUsd > 0 ? theme.live : theme.secondaryText))
                                     .monospacedDigit()
                             }
                         }
@@ -1428,9 +1518,10 @@ struct PopoverView: View {
             if stats.textCompressedRequests > 0 { return .text }
             return ModelClassification.engineMode(for: model)
         }()
-        let ratio = stats.savedInputTokens > 0
-            ? min(max(stats.savedInputTokens / max(maxSavedTokens, 1), 0), 1)
+        let magRatio = stats.savedInputTokens != 0
+            ? min(max(abs(stats.savedInputTokens) / max(maxSavedTokens, 1), 0), 1)
             : 0
+        let barColor = stats.savedInputTokens >= 0 ? theme.live : lossColor(theme: theme).opacity(0.78)
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
@@ -1444,6 +1535,26 @@ struct PopoverView: View {
                             .help(model)
 
                         engineBadge(engine, theme: theme)
+
+                        if let rsiModel = controller.rsiModel(for: model), rsiModel.opticalDemoted {
+                            Text("RSI→TEXT")
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(lossColor(theme: theme))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(
+                                    lossColor(theme: theme).opacity(0.14),
+                                    in: RoundedRectangle(cornerRadius: theme.badgeRadius, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: theme.badgeRadius, style: .continuous)
+                                        .strokeBorder(lossColor(theme: theme).opacity(0.32), lineWidth: 0.5)
+                                )
+                                .layoutPriority(1)
+                                .help(rsiModel.demoteReason ?? "Auto-demoted to text-only hygiene by RSI Governor (cap \(rsiModel.maxPaybackReads)r).")
+                        }
                     }
 
                     Text(
@@ -1477,25 +1588,39 @@ struct PopoverView: View {
                         }
                         return Fmt.savingsUsd(stats.savedUsd)
                     }()
-                    Text(
-                        stats.savedPct != 0 && stats.savedInputTokens != 0
-                            ? "\(Fmt.signedTokenDelta(stats.savedInputTokens)) weighted · \(modelUsdText)"
-                            : modelUsdText
-                    )
+                    let modelUsdColor: Color = {
+                        guard !unpricedModel else { return theme.secondaryText }
+                        if stats.savedUsd < 0 { return lossColor(theme: theme) }
+                        if stats.savedUsd > 0 { return theme.live }
+                        return theme.secondaryText
+                    }()
+                    HStack(spacing: 4) {
+                        if stats.savedPct != 0 && stats.savedInputTokens != 0 {
+                            Text(Fmt.savingsTokens(stats.savedInputTokens))
+                                .foregroundStyle(stats.savedInputTokens < 0 ? lossColor(theme: theme) : theme.secondaryText)
+                                .lineLimit(1)
+                            Text("·")
+                                .foregroundStyle(theme.tertiaryText)
+                        }
+                        Text(modelUsdText)
+                            .foregroundStyle(modelUsdColor)
+                            .lineLimit(1)
+                    }
                     .font(.caption)
-                    .foregroundStyle(stats.savedUsd < 0 && !unpricedModel ? lossColor(theme: theme) : theme.secondaryText)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.80)
                 }
             }
 
-            if ratio > 0 {
+            if magRatio > 0 {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
                             .fill(theme.controlRail)
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill((engine == .optical || engine == .hybrid) ? theme.accent : theme.live)
-                            .frame(width: max(4, geo.size.width * ratio))
+                            .fill(barColor)
+                            .frame(width: max(4, geo.size.width * magRatio))
                     }
                 }
                 .frame(height: 3.5)
@@ -2162,9 +2287,16 @@ struct PopoverView: View {
                 : "Enabled providers in ~/.kosha/registry.json")
 
         return VStack(alignment: .leading, spacing: 0) {
+            let ageLabel = relativeAgeLabel(from: controller.koshaRegistryUpdatedAt)
+            let koshaTrailing: String = {
+                if let ov = controller.health?.runtimeOverlay, ov.addedModels > 0 {
+                    return "+\(ov.addedModels) day-0 · \(ageLabel)"
+                }
+                return ageLabel
+            }()
             SectionHeader(
                 title: "Kosha Registry",
-                trailing: relativeAgeLabel(from: controller.koshaRegistryUpdatedAt)
+                trailing: koshaTrailing
             )
 
             Band {
@@ -2624,6 +2756,43 @@ struct PopoverView: View {
 
                 Hairline(inset: 14)
 
+                // Menu Bar icon style selector (Color Iris+Rail default = 22pt zero-text)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Menu Bar")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.primaryText)
+
+                    HStack(spacing: 5) {
+                        ForEach(MenuBarStyle.allCases, id: \.id) { style in
+                            let selected = controller.menuBarStyle == style
+                            Button {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+                                    controller.menuBarStyle = style
+                                }
+                            } label: {
+                                Text(style.label)
+                                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? theme.accent : theme.secondaryText)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(selected ? theme.accent.opacity(0.14) : theme.surface.opacity(0.6))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(selected ? theme.accent.opacity(0.45) : theme.hairline, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+
+                Hairline(inset: 14)
+
                 // Compression Live vs Paused
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
@@ -3059,6 +3228,8 @@ struct PopoverView: View {
 
         return Text(mode.rawValue)
             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(color)
             .padding(.horizontal, 4.5)
             .padding(.vertical, 1)
@@ -3652,29 +3823,41 @@ private struct DailySavingsChartView: View {
         }()
 
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
                 if let pt = hoveredPoint {
-                    let ptNeg = (metric == .usd ? pt.savedUsd : pt.savedTokens) < 0
-                    let ptUsd = Fmt.savingsUsd(pt.savedUsd)
-                    Text("\(pt.shortDateLabel) · \(Fmt.savingsTokens(pt.savedTokens)) wtd (\(Fmt.tokens(pt.rawSavedTokens)) raw) · \(ptUsd)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(ptNeg ? negColor : theme.primaryText)
-                        .monospacedDigit()
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if hasAnyData {
-                    let totalNeg = (metric == .usd ? totalUsd : totalWtd) < 0
-                    let usdText = Fmt.savingsUsd(totalUsd)
-                    Text(
-                        totalRaw > 0
-                            ? "14d: \(Fmt.savingsTokens(totalWtd)) · \(Fmt.tokens(totalRaw)) raw · \(usdText)"
-                            : "14d: \(Fmt.savingsTokens(totalWtd)) · \(usdText)"
-                    )
+                    HStack(spacing: 4) {
+                        Text("\(pt.shortDateLabel) ·")
+                            .foregroundStyle(theme.primaryText)
+                        Text("\(Fmt.savingsTokens(pt.savedTokens)) wtd")
+                            .foregroundStyle(pt.savedTokens < 0 ? negColor : theme.primaryText)
+                        Text("·")
+                            .foregroundStyle(theme.tertiaryText)
+                        Text(Fmt.savingsUsd(pt.savedUsd))
+                            .foregroundStyle(pt.savedUsd < 0 ? negColor : (pt.savedUsd > 0 ? theme.live : theme.secondaryText))
+                    }
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(totalNeg ? negColor : theme.secondaryText)
                     .monospacedDigit()
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                } else if hasAnyData {
+                    HStack(spacing: 4) {
+                        Text("14d:")
+                            .foregroundStyle(theme.secondaryText)
+                        Text(Fmt.savingsTokens(totalWtd))
+                            .foregroundStyle(totalWtd < 0 ? negColor : theme.primaryText)
+                        if totalRaw > 0 {
+                            Text("· \(Fmt.tokens(totalRaw)) raw")
+                                .foregroundStyle(theme.secondaryText)
+                        }
+                        Text("·")
+                            .foregroundStyle(theme.tertiaryText)
+                        Text(Fmt.savingsUsd(totalUsd))
+                            .foregroundStyle(totalUsd < 0 ? negColor : (totalUsd > 0 ? theme.live : theme.secondaryText))
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.76)
                 } else {
                     Text("Awaiting compressible traffic")
                         .font(.system(size: 10))
@@ -3980,12 +4163,18 @@ private struct DailySavingsChartView: View {
 private struct HeatmapCell: Identifiable, Hashable {
     let id: String
     let label: String
+    let shortDayLabel: String
     let value: Double
     let savedTokens: Double
     let savedUsd: Double
     let requests: Int
     let isCurrent: Bool
     let isPlaceholder: Bool
+    let topModels: [BucketModelSlice]
+
+    var hasOppositePolarity: Bool {
+        (savedTokens > 0 && savedUsd < 0) || (savedTokens < 0 && savedUsd > 0)
+    }
 }
 
 private struct HeatmapWeekColumn: Identifiable {
@@ -3994,12 +4183,29 @@ private struct HeatmapWeekColumn: Identifiable {
     let cells: [HeatmapCell]
 }
 
-private struct SavingsHeatmapView: View {
+struct SavingsHeatmapView: View {
     let stats: ProxyStatsResponse?
     @Binding var range: HeatmapRange
     @Binding var metric: DailyChartMetric
     let theme: Theme
+    var initialPinnedCellId: String? = nil
     @State private var hoveredCellId: String? = nil
+    @State private var pinnedCellId: String? = nil
+
+    init(
+        stats: ProxyStatsResponse?,
+        range: Binding<HeatmapRange>,
+        metric: Binding<DailyChartMetric>,
+        theme: Theme,
+        initialPinnedCellId: String? = nil
+    ) {
+        self.stats = stats
+        self._range = range
+        self._metric = metric
+        self.theme = theme
+        self.initialPinnedCellId = initialPinnedCellId
+        self._pinnedCellId = State(initialValue: initialPinnedCellId)
+    }
 
     private static var gregorianCal: Calendar {
         var cal = Calendar(identifier: .gregorian)
@@ -4017,6 +4223,7 @@ private struct SavingsHeatmapView: View {
     }()
 
     private static let monthAbbrs = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    private static let weekdayAbbrs = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     private static let weekdayHeader = ["M", "T", "W", "T", "F", "S", "S"]
 
     private var negColor: Color {
@@ -4024,7 +4231,6 @@ private struct SavingsHeatmapView: View {
     }
 
     private func mondayBasedIndex(_ date: Date, cal: Calendar) -> Int {
-        // Calendar weekday: 1 = Sun, 2 = Mon ... 7 = Sat -> Mon = 0 ... Sun = 6
         let wd = cal.component(.weekday, from: date)
         return (wd + 5) % 7
     }
@@ -4033,43 +4239,44 @@ private struct SavingsHeatmapView: View {
         let currentHour = Self.gregorianCal.component(.hour, from: Date())
         let byHour = Dictionary((stats?.hourlyToday ?? []).map { ($0.hour, $0) }, uniquingKeysWith: { _, latest in latest })
         return (0..<24).map { h in
+            let hrShort = String(format: "%02d", h)
             if let pt = byHour[h] {
                 let v = metric == .usd ? pt.savedUsd : pt.savedTokens
                 return HeatmapCell(
                     id: "h-\(h)",
                     label: "Today \(pt.hourLabel)",
+                    shortDayLabel: hrShort,
                     value: v,
                     savedTokens: pt.savedTokens,
                     savedUsd: pt.savedUsd,
                     requests: pt.requests,
                     isCurrent: pt.isCurrentHour,
-                    isPlaceholder: false
+                    isPlaceholder: false,
+                    topModels: pt.topModels
                 )
             }
             return HeatmapCell(
                 id: "h-\(h)",
                 label: String(format: "Today %02d:00", h),
+                shortDayLabel: hrShort,
                 value: 0,
                 savedTokens: 0,
                 savedUsd: 0,
                 requests: 0,
                 isCurrent: h == currentHour,
-                isPlaceholder: false
+                isPlaceholder: false,
+                topModels: []
             )
         }
     }
 
     private func historyLookup() -> [String: DailySavingsPoint] {
         var map: [String: DailySavingsPoint] = [:]
-        for p in (stats?.daily ?? []) {
-            if !p.date.isEmpty {
-                map[p.date] = p
-            }
+        for p in (stats?.daily ?? []) where !p.date.isEmpty {
+            map[p.date] = p
         }
-        for p in (stats?.dailyHistory ?? []) {
-            if !p.date.isEmpty {
-                map[p.date] = p
-            }
+        for p in (stats?.dailyHistory ?? []) where !p.date.isEmpty {
+            map[p.date] = p
         }
         return map
     }
@@ -4096,23 +4303,27 @@ private struct SavingsHeatmapView: View {
         while cursor <= today && guardDays < 3660 {
             let key = Self.dateParser.string(from: cursor)
             let isToday = key == todayKey
+            let wdIdx = mondayBasedIndex(cursor, cal: cal)
+            let shortWd = isToday ? "Now" : Self.weekdayAbbrs[wdIdx]
             if let pt = lookup[key] {
                 let v = metric == .usd ? pt.savedUsd : pt.savedTokens
                 cells.append(HeatmapCell(
                     id: key,
-                    label: isToday ? "Today (\(key))" : pt.shortDateLabel,
+                    label: isToday ? "Today" : pt.shortDateLabel,
+                    shortDayLabel: shortWd,
                     value: v,
                     savedTokens: pt.savedTokens,
                     savedUsd: pt.savedUsd,
                     requests: pt.requests,
                     isCurrent: isToday,
-                    isPlaceholder: false
+                    isPlaceholder: false,
+                    topModels: pt.topModels
                 ))
             } else {
                 let parts = key.split(separator: "-")
                 let shortLabel: String
                 if isToday {
-                    shortLabel = "Today (\(key))"
+                    shortLabel = "Today"
                 } else if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]), (1...12).contains(m) {
                     shortLabel = "\(Self.monthAbbrs[m - 1]) \(d)"
                 } else {
@@ -4121,12 +4332,14 @@ private struct SavingsHeatmapView: View {
                 cells.append(HeatmapCell(
                     id: key,
                     label: shortLabel,
+                    shortDayLabel: shortWd,
                     value: 0,
                     savedTokens: 0,
                     savedUsd: 0,
                     requests: 0,
                     isCurrent: isToday,
-                    isPlaceholder: false
+                    isPlaceholder: false,
+                    topModels: []
                 ))
             }
             guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
@@ -4147,12 +4360,14 @@ private struct SavingsHeatmapView: View {
             HeatmapCell(
                 id: "pad-lead-\(i)",
                 label: "",
+                shortDayLabel: "",
                 value: 0,
                 savedTokens: 0,
                 savedUsd: 0,
                 requests: 0,
                 isCurrent: false,
-                isPlaceholder: true
+                isPlaceholder: true,
+                topModels: []
             )
         }
         padded.append(contentsOf: dayCells)
@@ -4161,15 +4376,18 @@ private struct SavingsHeatmapView: View {
             padded.append(HeatmapCell(
                 id: "pad-trail-\(i)",
                 label: "",
+                shortDayLabel: "",
                 value: 0,
                 savedTokens: 0,
                 savedUsd: 0,
                 requests: 0,
                 isCurrent: false,
-                isPlaceholder: true
+                isPlaceholder: true,
+                topModels: []
             ))
         }
 
+        let totalWeeks = padded.count / 7
         var columns: [HeatmapWeekColumn] = []
         var prevMonth: Int? = nil
         var lastLabelCol: Int? = nil
@@ -4184,17 +4402,22 @@ private struct SavingsHeatmapView: View {
             if weekPos == 0, let firstReal = realDates.first {
                 let m = cal.component(.month, from: firstReal)
                 if (1...12).contains(m) {
-                    monthLabel = Self.monthAbbrs[m - 1]
                     prevMonth = m
-                    lastLabelCol = weekPos
+                    // Avoid clipping first month abbreviation at trailing-anchored scroll edge on 1Y/All
+                    if totalWeeks <= 26 {
+                        monthLabel = Self.monthAbbrs[m - 1]
+                        lastLabelCol = weekPos
+                    }
                 }
             } else if let monthStart = realDates.first(where: { cal.component(.day, from: $0) == 1 }) {
                 let m = cal.component(.month, from: monthStart)
                 if m != prevMonth && (1...12).contains(m) {
                     prevMonth = m
                     if lastLabelCol == nil || weekPos - lastLabelCol! >= 2 {
-                        monthLabel = Self.monthAbbrs[m - 1]
-                        lastLabelCol = weekPos
+                        if totalWeeks <= 26 || weekPos >= totalWeeks - 20 {
+                            monthLabel = Self.monthAbbrs[m - 1]
+                            lastLabelCol = weekPos
+                        }
                     }
                 }
             }
@@ -4207,55 +4430,198 @@ private struct SavingsHeatmapView: View {
         return columns
     }
 
-    private func cellColor(for cell: HeatmapCell, maxPos: Double, maxNeg: Double) -> Color {
-        if cell.isPlaceholder {
-            return .clear
+    private func buildMonthRows(from dayCells: [HeatmapCell]) -> [[HeatmapCell]] {
+        buildWeekColumns(from: dayCells).map(\.cells)
+    }
+
+    private func intensity(for cell: HeatmapCell, maxPos: Double, maxNeg: Double) -> Double {
+        let cap = cell.value >= 0 ? maxPos : maxNeg
+        return Fmt.perceptualIntensity(magnitude: abs(cell.value), maxMagnitude: cap)
+    }
+
+    private func compactValueTag(_ value: Double) -> String {
+        guard value != 0 else { return "" }
+        if metric == .usd {
+            let a = abs(value)
+            if a >= 10 { return String(format: "$%.0f", a) }
+            if a >= 1 { return String(format: "$%.1f", a) }
+            if a >= 0.01 { return String(format: "%.0f¢", a * 100) }
+            return "<1¢"
         }
-        if cell.requests == 0 || cell.value == 0 {
-            return cell.requests > 0 ? theme.secondaryText.opacity(0.28) : theme.controlRail
+        return Fmt.tokens(abs(value))
+    }
+
+    private func handleTap(_ cell: HeatmapCell) {
+        guard !cell.isPlaceholder else { return }
+        pinnedCellId = (pinnedCellId == cell.id) ? nil : cell.id
+    }
+
+    private func polarityColor(for value: Double, neutral: Color? = nil) -> Color {
+        if value > 0 { return theme.live }
+        if value < 0 { return negColor }
+        return neutral ?? theme.secondaryText
+    }
+
+    @ViewBuilder
+    private func polarityLine(tokens: Double, usd: Double, requests: Int? = nil, label: String? = nil) -> some View {
+        HStack(spacing: 4) {
+            if let label, !label.isEmpty {
+                Text(label)
+                    .foregroundStyle(theme.primaryText)
+                Text("·")
+                    .foregroundStyle(theme.tertiaryText)
+            }
+            Text(Fmt.savingsTokens(tokens))
+                .foregroundStyle(polarityColor(for: tokens, neutral: theme.secondaryText))
+            Text("·")
+                .foregroundStyle(theme.tertiaryText)
+            Text(Fmt.savingsUsd(usd))
+                .foregroundStyle(polarityColor(for: usd, neutral: theme.secondaryText))
+            if let requests {
+                Text("· \(requests) req")
+                    .foregroundStyle(theme.tertiaryText)
+            }
         }
-        if cell.value > 0 {
-            let ratio = maxPos > 0 ? min(1.0, cell.value / maxPos) : 0.25
-            let alpha: Double = ratio >= 0.72 ? 0.92 : ratio >= 0.42 ? 0.68 : ratio >= 0.16 ? 0.44 : 0.24
-            return theme.live.opacity(alpha)
-        } else {
-            let ratio = maxNeg > 0 ? min(1.0, abs(cell.value) / maxNeg) : 0.25
-            let alpha: Double = ratio >= 0.72 ? 0.92 : ratio >= 0.42 ? 0.68 : ratio >= 0.16 ? 0.44 : 0.24
-            return negColor.opacity(alpha)
+        .font(.system(size: 9.5, weight: .medium))
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+    }
+
+    @ViewBuilder
+    private func topModelsStrip(_ models: [BucketModelSlice]) -> some View {
+        if !models.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(Array(models.prefix(2))) { m in
+                    let mVal = metric == .usd ? m.savedUsd : m.savedTokens
+                    let mText = metric == .usd ? Fmt.savingsUsd(m.savedUsd) : Fmt.savingsTokens(m.savedTokens)
+                    HStack(spacing: 3) {
+                        Text(Fmt.compactModelName(m.model))
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(mText)
+                            .foregroundStyle(polarityColor(for: mVal, neutral: theme.secondaryText))
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        theme.controlRail.opacity(0.65),
+                        in: RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                            .strokeBorder(polarityColor(for: mVal, neutral: theme.hairline).opacity(0.28), lineWidth: 0.5)
+                    )
+                }
+                Spacer(minLength: 0)
+            }
         }
     }
 
     @ViewBuilder
-    private func heatmapTile(_ cell: HeatmapCell, size: CGFloat?, maxPos: Double, maxNeg: Double) -> some View {
-        let radius: CGFloat = theme.layout == .instrumentation ? 1.5 : 2.5
-        let isHovered = hoveredCellId == cell.id
-        let baseFill = cellColor(for: cell, maxPos: maxPos, maxNeg: maxNeg)
+    private func dayBalanceBar(savedDays: Int, costDays: Int, idleDays: Int, height: CGFloat = 4) -> some View {
+        let total = max(1, savedDays + costDays + idleDays)
+        GeometryReader { geo in
+            let w = geo.size.width
+            let savedW = w * CGFloat(savedDays) / CGFloat(total)
+            let costW = w * CGFloat(costDays) / CGFloat(total)
+            let idleW = max(0, w - savedW - costW)
+            HStack(spacing: 1) {
+                if savedDays > 0 {
+                    Capsule(style: .continuous)
+                        .fill(theme.live)
+                        .frame(width: max(3, savedW - (costDays > 0 || idleDays > 0 ? 0.5 : 0)))
+                }
+                if costDays > 0 {
+                    Capsule(style: .continuous)
+                        .fill(negColor)
+                        .frame(width: max(3, costW - (idleDays > 0 ? 0.5 : 0)))
+                }
+                if idleDays > 0 {
+                    Capsule(style: .continuous)
+                        .fill(theme.secondaryText.opacity(0.28))
+                        .frame(width: max(2, idleW))
+                }
+            }
+        }
+        .frame(height: height)
+    }
 
+    @ViewBuilder
+    private func jewelLens(
+        _ cell: HeatmapCell,
+        size: CGFloat,
+        maxPos: Double,
+        maxNeg: Double,
+        isSelected: Bool
+    ) -> some View {
+        let radius: CGFloat = theme.layout == .instrumentation
+            ? 1.5
+            : max(2.2, size * 0.24)
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let tile = shape
-            .fill(baseFill)
-            .overlay {
-                if !cell.isPlaceholder && (isHovered || cell.isCurrent) {
-                    shape.strokeBorder(
-                        isHovered ? theme.accent : theme.primaryText.opacity(0.45),
-                        lineWidth: isHovered ? 1.2 : 0.8
-                    )
-                }
-            }
-            .contentShape(Rectangle())
-            .onHover { entering in
-                guard !cell.isPlaceholder else { return }
-                if entering {
-                    hoveredCellId = cell.id
-                } else if hoveredCellId == cell.id {
-                    hoveredCellId = nil
-                }
-            }
+        let pipSize: CGFloat = size >= 12 ? 3.5 : 2.5
+        let dotSize: CGFloat = size >= 12 ? 3.5 : 2.6
 
-        if let size {
-            tile.frame(width: size, height: size)
-        } else {
-            tile.frame(maxWidth: .infinity)
+        ZStack {
+            if cell.isPlaceholder {
+                Color.clear
+            } else if cell.requests == 0 {
+                // High-visibility recessed film pinhole for zero-traffic days
+                shape
+                    .fill(theme.controlRail.opacity(0.62))
+                    .overlay(shape.strokeBorder(theme.hairline.opacity(0.70), lineWidth: 0.5))
+                Circle()
+                    .fill(theme.secondaryText.opacity(theme.layout == .editorial ? 0.36 : 0.45))
+                    .frame(width: dotSize, height: dotSize)
+            } else if cell.value == 0 {
+                shape
+                    .fill(theme.secondaryText.opacity(0.24))
+                    .overlay(shape.strokeBorder(theme.secondaryText.opacity(0.36), lineWidth: 0.6))
+            } else {
+                let norm = intensity(for: cell, maxPos: maxPos, maxNeg: maxNeg)
+                let baseTone = cell.value > 0 ? theme.live : negColor
+                let fillAlpha = 0.32 + 0.66 * norm
+                let rimAlpha = 0.48 + 0.42 * norm
+
+                shape
+                    .fill(baseTone.opacity(fillAlpha))
+                    .overlay(
+                        shape.strokeBorder(baseTone.opacity(rimAlpha), lineWidth: 0.75)
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        if cell.hasOppositePolarity {
+                            Circle()
+                                .fill(cell.value > 0 ? negColor : theme.live)
+                                .frame(width: pipSize, height: pipSize)
+                                .padding(size >= 12 ? 1.5 : 0.8)
+                        }
+                    }
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay {
+            if !cell.isPlaceholder && (isSelected || cell.isCurrent) {
+                shape.strokeBorder(
+                    isSelected ? theme.accent : theme.primaryText.opacity(0.78),
+                    lineWidth: isSelected ? 1.45 : 1.0
+                )
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { entering in
+            guard !cell.isPlaceholder else { return }
+            if entering {
+                hoveredCellId = cell.id
+            } else if hoveredCellId == cell.id {
+                hoveredCellId = nil
+            }
+        }
+        .onTapGesture {
+            handleTap(cell)
         }
     }
 
@@ -4264,6 +4630,7 @@ private struct SavingsHeatmapView: View {
             switch range {
             case .day: return buildHourlyCells()
             case .week: return buildDailyRange(daysBack: 7)
+            case .fourteenDays: return buildDailyRange(daysBack: 14)
             case .month: return buildDailyRange(daysBack: 30)
             case .year: return buildDailyRange(daysBack: 365)
             case .all: return buildDailyRange(daysBack: nil)
@@ -4271,231 +4638,725 @@ private struct SavingsHeatmapView: View {
         }()
 
         let activeCells = cells.filter { !$0.isPlaceholder }
-        let hoveredCell = hoveredCellId.flatMap { id in activeCells.first(where: { $0.id == id }) }
+        let selectedId = hoveredCellId ?? pinnedCellId
+        let inspectedCell = selectedId.flatMap { id in activeCells.first(where: { $0.id == id }) }
         let values = activeCells.map(\.value)
         let maxPos = max(metric == .usd ? 0.001 : 1.0, values.max() ?? 0)
         let maxNeg = max(metric == .usd ? 0.001 : 1.0, -(values.min() ?? 0))
         let totalWtd = activeCells.reduce(0.0) { $0 + $1.savedTokens }
         let totalUsd = activeCells.reduce(0.0) { $0 + $1.savedUsd }
         let totalReqs = activeCells.reduce(0) { $0 + $1.requests }
+        let savedCount = activeCells.filter { $0.requests > 0 && $0.value > 0 }.count
+        let costCount = activeCells.filter { $0.requests > 0 && $0.value < 0 }.count
+        let idleCount = activeCells.filter { $0.requests == 0 || $0.value == 0 }.count
 
-        VStack(alignment: .leading, spacing: 6) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text(range == .day ? "24h Today" : "Savings (\(range.rawValue))")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(theme.tertiaryText)
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 1) {
-                        ForEach(HeatmapRange.allCases) { r in
-                            let active = range == r
-                            Button {
-                                hoveredCellId = nil
-                                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
-                                    range = r
-                                }
-                            } label: {
-                                Text(r.rawValue)
-                                    .font(.system(size: 9, weight: active ? .semibold : .medium))
-                                    .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background {
-                                        if active {
-                                            RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
-                                                .fill(theme.controlPill)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
-                                                        .strokeBorder(theme.hairline, lineWidth: 0.5)
-                                                )
-                                        }
-                                    }
+        VStack(alignment: .leading, spacing: 7) {
+            // Unified Chronos header: range rail (left) + metric toggle (right)
+            HStack(alignment: .center, spacing: 6) {
+                HStack(spacing: 1) {
+                    ForEach(HeatmapRange.allCases) { r in
+                        let active = range == r
+                        Button {
+                            hoveredCellId = nil
+                            pinnedCellId = nil
+                            withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                                range = r
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(active ? [.isSelected] : [])
+                        } label: {
+                            Text(r.rawValue)
+                                .font(.system(size: 8.8, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background {
+                                    if active {
+                                        RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                            .fill(theme.controlPill)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                                    .strokeBorder(theme.hairline, lineWidth: 0.5)
+                                            )
+                                    }
+                                }
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? [.isSelected] : [])
                     }
-                    .padding(1.5)
-                    .background(
-                        theme.controlRail,
-                        in: RoundedRectangle(cornerRadius: max(3.5, theme.badgeRadius + 1), style: .continuous)
-                    )
                 }
+                .padding(1.5)
+                .background(
+                    theme.controlRail,
+                    in: RoundedRectangle(cornerRadius: max(3.5, theme.badgeRadius + 1), style: .continuous)
+                )
 
-                if let cell = hoveredCell {
-                    let isNeg = cell.value < 0
-                    let valText = "\(Fmt.savingsTokens(cell.savedTokens)) · \(Fmt.savingsUsd(cell.savedUsd))"
-                    Text("\(cell.label) · \(cell.requests) req · \(valText)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isNeg ? negColor : theme.primaryText)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else {
-                    let netVal = metric == .usd ? totalUsd : totalWtd
-                    let netColor = netVal < 0 ? negColor : theme.secondaryText
-                    Text("\(Fmt.savingsTokens(totalWtd)) · \(Fmt.savingsUsd(totalUsd)) (\(totalReqs) req)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(netColor)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                Spacer(minLength: 4)
+
+                HStack(spacing: 1) {
+                    ForEach(DailyChartMetric.allCases) { m in
+                        let active = metric == m
+                        Button {
+                            withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                                metric = m
+                            }
+                        } label: {
+                            Text(m == .tokens ? "Tok" : "USD")
+                                .font(.system(size: 8.8, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background {
+                                    if active {
+                                        RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                            .fill(theme.controlPill)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: max(2.5, theme.badgeRadius), style: .continuous)
+                                                    .strokeBorder(theme.hairline, lineWidth: 0.5)
+                                            )
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? [.isSelected] : [])
+                    }
                 }
+                .padding(1.5)
+                .background(
+                    theme.controlRail,
+                    in: RoundedRectangle(cornerRadius: max(3.5, theme.badgeRadius + 1), style: .continuous)
+                )
             }
 
+            // Scale-adaptive instrument body
             switch range {
             case .day:
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 3) {
-                        Text("00h")
-                            .font(.system(size: 8.5, design: .monospaced))
-                            .foregroundStyle(theme.tertiaryText)
-                            .frame(width: 22, alignment: .leading)
-                        ForEach(Array(cells.prefix(12))) { cell in
-                            heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
-                                .frame(height: 16)
+                let eqH: CGFloat = 54
+                let halfH: CGFloat = eqH / 2
+                VStack(alignment: .leading, spacing: 4) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: max(3, theme.badgeRadius), style: .continuous)
+                            .fill(theme.controlRail.opacity(0.55))
+
+                        Rectangle()
+                            .fill(theme.secondaryText.opacity(0.32))
+                            .frame(height: 0.75)
+
+                        HStack(alignment: .center, spacing: 2.5) {
+                            ForEach(cells) { cell in
+                                let norm = intensity(for: cell, maxPos: maxPos, maxNeg: maxNeg)
+                                let isSelected = selectedId == cell.id
+                                let barCorner: CGFloat = theme.layout == .instrumentation ? 0.8 : 1.5
+                                let barFill = cell.value > 0 ? theme.live : negColor
+                                let barH = cell.value != 0 ? max(4, (halfH - 4) * CGFloat(norm)) : 0
+
+                                ZStack {
+                                    if cell.isCurrent {
+                                        Rectangle()
+                                            .fill(theme.accent.opacity(0.18))
+                                    }
+                                    VStack(spacing: 0) {
+                                        VStack(spacing: 0) {
+                                            Spacer(minLength: 0)
+                                            if cell.value > 0 {
+                                                RoundedRectangle(cornerRadius: barCorner, style: .continuous)
+                                                    .fill(barFill.opacity(isSelected ? 1.0 : 0.48 + 0.50 * norm))
+                                                    .overlay(alignment: .top) {
+                                                        Capsule()
+                                                            .fill(cell.isCurrent || isSelected ? theme.primaryText : barFill)
+                                                            .frame(height: 1.5)
+                                                    }
+                                                    .frame(height: barH)
+                                            }
+                                        }
+                                        .frame(height: halfH)
+
+                                        VStack(spacing: 0) {
+                                            if cell.value < 0 {
+                                                RoundedRectangle(cornerRadius: barCorner, style: .continuous)
+                                                    .fill(barFill.opacity(isSelected ? 1.0 : 0.48 + 0.50 * norm))
+                                                    .overlay(alignment: .bottom) {
+                                                        Capsule()
+                                                            .fill(isSelected ? theme.primaryText : barFill)
+                                                            .frame(height: 1.5)
+                                                    }
+                                                    .frame(height: barH)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        .frame(height: halfH)
+                                    }
+                                    .padding(.horizontal, 0.5)
+
+                                    if cell.value == 0 {
+                                        Circle()
+                                            .fill(cell.requests > 0 ? theme.secondaryText.opacity(0.6) : theme.secondaryText.opacity(0.32))
+                                            .frame(width: cell.requests > 0 ? 3 : 2.2, height: cell.requests > 0 ? 3 : 2.2)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(height: eqH)
+                                .overlay {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                            .strokeBorder(theme.accent, lineWidth: 1.1)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                                .onHover { entering in
+                                    if entering {
+                                        hoveredCellId = cell.id
+                                    } else if hoveredCellId == cell.id {
+                                        hoveredCellId = nil
+                                    }
+                                }
+                                .onTapGesture { handleTap(cell) }
+                            }
                         }
+                        .padding(.horizontal, 4)
                     }
-                    HStack(spacing: 3) {
-                        Text("12h")
-                            .font(.system(size: 8.5, design: .monospaced))
-                            .foregroundStyle(theme.tertiaryText)
-                            .frame(width: 22, alignment: .leading)
-                        ForEach(Array(cells.dropFirst(12))) { cell in
-                            heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
-                                .frame(height: 16)
-                        }
-                    }
+                    .frame(height: eqH)
+
                     HStack {
-                        Text("00/12")
+                        Text("00")
                         Spacer()
-                        Text("03/15")
+                        Text("06")
                         Spacer()
-                        Text("06/18")
+                        Text("12")
                         Spacer()
-                        Text("09/21")
+                        Text("18")
                         Spacer()
-                        Text("11/23")
+                        Text("Now")
+                            .foregroundStyle(theme.primaryText)
                     }
-                    .padding(.leading, 25)
                     .font(.system(size: 8.5, design: .monospaced))
                     .foregroundStyle(theme.tertiaryText)
+
+                    if let cell = inspectedCell {
+                        polarityLine(tokens: cell.savedTokens, usd: cell.savedUsd, requests: cell.requests, label: cell.label)
+                        topModelsStrip(cell.topModels)
+                    } else {
+                        polarityLine(tokens: totalWtd, usd: totalUsd, requests: totalReqs, label: "\(savedCount)h ok · \(costCount)h cost")
+                    }
                 }
 
             case .week:
-                HStack(spacing: 4) {
-                    ForEach(cells) { cell in
-                        VStack(spacing: 2) {
-                            heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
-                                .frame(height: 24)
-                            Text(cell.isCurrent ? "Today" : cell.label)
-                                .font(.system(size: 8.5, weight: cell.isCurrent ? .semibold : .regular))
-                                .foregroundStyle(cell.isCurrent ? theme.primaryText : theme.tertiaryText)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                let chH: CGFloat = 46
+                let halfCh: CGFloat = chH / 2
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        ForEach(cells) { cell in
+                            let norm = intensity(for: cell, maxPos: maxPos, maxNeg: maxNeg)
+                            let isSelected = selectedId == cell.id
+                            let barFill = cell.value > 0 ? theme.live : negColor
+                            let barH = cell.value != 0 ? max(4, (halfCh - 4) * CGFloat(norm)) : 0
+                            let channelShape = RoundedRectangle(cornerRadius: max(3, theme.badgeRadius + 1), style: .continuous)
+
+                            VStack(spacing: 3) {
+                                Text(cell.requests > 0 ? compactValueTag(cell.value) : "—")
+                                    .font(.system(size: 7.8, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(cell.value > 0 ? theme.live : (cell.value < 0 ? negColor : theme.tertiaryText))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+
+                                ZStack {
+                                    channelShape
+                                        .fill(theme.controlRail.opacity(0.72))
+                                        .overlay(
+                                            channelShape.strokeBorder(
+                                                isSelected ? theme.accent : (cell.isCurrent ? theme.primaryText.opacity(0.55) : theme.hairline.opacity(0.85)),
+                                                lineWidth: isSelected ? 1.3 : 0.65
+                                            )
+                                        )
+
+                                    Rectangle()
+                                        .fill(theme.secondaryText.opacity(0.32))
+                                        .frame(height: 0.75)
+                                        .padding(.horizontal, 4)
+
+                                    if cell.value != 0 {
+                                        VStack(spacing: 0) {
+                                            VStack(spacing: 0) {
+                                                Spacer(minLength: 0)
+                                                if cell.value > 0 {
+                                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                                        .fill(barFill.opacity(0.45 + 0.52 * norm))
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                                                .strokeBorder(barFill.opacity(0.75), lineWidth: 0.6)
+                                                        )
+                                                        .frame(height: barH)
+                                                }
+                                            }
+                                            .frame(height: halfCh)
+
+                                            VStack(spacing: 0) {
+                                                if cell.value < 0 {
+                                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                                        .fill(barFill.opacity(0.45 + 0.52 * norm))
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                                                .strokeBorder(barFill.opacity(0.75), lineWidth: 0.6)
+                                                        )
+                                                        .frame(height: barH)
+                                                }
+                                                Spacer(minLength: 0)
+                                            }
+                                            .frame(height: halfCh)
+                                        }
+                                        .padding(.horizontal, 4)
+                                    } else {
+                                        Circle()
+                                            .fill(cell.requests > 0 ? theme.secondaryText.opacity(0.55) : theme.secondaryText.opacity(0.32))
+                                            .frame(width: 3, height: 3)
+                                    }
+                                }
+                                .frame(height: chH)
+                                .overlay(alignment: .topTrailing) {
+                                    if cell.hasOppositePolarity {
+                                        Circle()
+                                            .fill(cell.value > 0 ? negColor : theme.live)
+                                            .frame(width: 3.5, height: 3.5)
+                                            .padding(3)
+                                    }
+                                }
+
+                                Text(cell.shortDayLabel)
+                                    .font(.system(size: 8.5, weight: cell.isCurrent ? .semibold : .regular))
+                                    .foregroundStyle(cell.isCurrent ? theme.primaryText : theme.tertiaryText)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                            .onHover { entering in
+                                if entering {
+                                    hoveredCellId = cell.id
+                                } else if hoveredCellId == cell.id {
+                                    hoveredCellId = nil
+                                }
+                            }
+                            .onTapGesture { handleTap(cell) }
                         }
-                        .frame(maxWidth: .infinity)
+                    }
+
+                    if let cell = inspectedCell {
+                        polarityLine(tokens: cell.savedTokens, usd: cell.savedUsd, requests: cell.requests, label: cell.label)
+                        topModelsStrip(cell.topModels)
+                    } else {
+                        polarityLine(tokens: totalWtd, usd: totalUsd, requests: totalReqs, label: "7d net")
+                    }
+                }
+
+            case .fourteenDays:
+                let plotH: CGFloat = 60
+                let rawMaxPos = max(0, values.max() ?? 0)
+                let rawMaxNeg = max(0, -(values.min() ?? 0))
+                let hasNeg = rawMaxNeg > 0
+                let minFloor = metric == .usd ? 0.001 : 1.0
+                let scalePos = max(rawMaxPos, hasNeg ? 0 : minFloor)
+                let scaleNeg = max(minFloor, rawMaxNeg)
+                let posZoneH: CGFloat = hasNeg
+                    ? (rawMaxPos > 0 ? max(18, min(plotH - 18, floor(plotH * CGFloat(rawMaxPos / (rawMaxPos + rawMaxNeg))))) : 4)
+                    : plotH
+                let negZoneH: CGFloat = hasNeg ? max(14, plotH - posZoneH) : 0
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .bottom, spacing: 6) {
+                        ZStack(alignment: .top) {
+                            VStack(spacing: 0) {
+                                DashedHorizontalRule(color: theme.hairline)
+                                Spacer().frame(height: max(0, posZoneH - 1))
+                                Rectangle().fill(theme.secondaryText.opacity(0.36)).frame(height: 0.9)
+                                if hasNeg {
+                                    Spacer(minLength: 0)
+                                    DashedHorizontalRule(color: negColor.opacity(0.30))
+                                }
+                            }
+                            .frame(height: plotH)
+
+                            HStack(alignment: .top, spacing: 3) {
+                                ForEach(cells) { cell in
+                                    let isSelected = selectedId == cell.id
+                                    let barCorner: CGFloat = theme.layout == .instrumentation ? 1 : 2.5
+                                    let barShape = RoundedRectangle(cornerRadius: barCorner, style: .continuous)
+
+                                    VStack(spacing: 0) {
+                                        VStack(spacing: 0) {
+                                            Spacer(minLength: 0)
+                                            if cell.value > 0, scalePos > 0 {
+                                                let barH = max(3, CGFloat(cell.value / scalePos) * (posZoneH - 2))
+                                                if cell.isCurrent {
+                                                    barShape
+                                                        .fill(isSelected ? theme.accent.opacity(0.68) : theme.live.opacity(0.60))
+                                                        .overlay(
+                                                            barShape.strokeBorder(
+                                                                isSelected ? theme.accent : theme.live,
+                                                                style: StrokeStyle(lineWidth: 1, dash: [2.5, 2])
+                                                            )
+                                                        )
+                                                        .frame(height: barH)
+                                                } else {
+                                                    barShape
+                                                        .fill(isSelected ? theme.accent : theme.live)
+                                                        .frame(height: barH)
+                                                }
+                                            } else if cell.value == 0 {
+                                                barShape
+                                                    .fill(theme.secondaryText.opacity(cell.isCurrent ? 0.45 : 0.25))
+                                                    .frame(height: cell.isCurrent ? 3 : 2)
+                                            }
+                                        }
+                                        .frame(height: posZoneH)
+
+                                        if hasNeg {
+                                            VStack(spacing: 0) {
+                                                if cell.value < 0 {
+                                                    let barH = max(3, CGFloat(abs(cell.value) / scaleNeg) * (negZoneH - 2))
+                                                    if cell.isCurrent {
+                                                        barShape
+                                                            .fill(isSelected ? theme.danger.opacity(0.72) : negColor.opacity(0.60))
+                                                            .overlay(
+                                                                barShape.strokeBorder(
+                                                                    isSelected ? theme.danger : negColor,
+                                                                    style: StrokeStyle(lineWidth: 1, dash: [2.5, 2])
+                                                                )
+                                                            )
+                                                            .frame(height: barH)
+                                                    } else {
+                                                        barShape
+                                                            .fill(isSelected ? theme.danger : negColor)
+                                                            .frame(height: barH)
+                                                    }
+                                                }
+                                                Spacer(minLength: 0)
+                                            }
+                                            .frame(height: negZoneH)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: plotH)
+                                    .contentShape(Rectangle())
+                                    .onHover { entering in
+                                        if entering {
+                                            hoveredCellId = cell.id
+                                        } else if hoveredCellId == cell.id {
+                                            hoveredCellId = nil
+                                        }
+                                    }
+                                    .onTapGesture { handleTap(cell) }
+                                }
+                            }
+                        }
+
+                        ZStack(alignment: .topTrailing) {
+                            if rawMaxPos > 0 {
+                                Text("↑\(metric == .usd ? Fmt.usd(scalePos) : Fmt.tokens(scalePos))")
+                                    .foregroundStyle(theme.live)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            if hasNeg {
+                                let zeroY = max(rawMaxPos > 0 ? 11 : 0, min(plotH - 18, posZoneH - 5.5))
+                                Text(metric == .usd ? "$0" : "0")
+                                    .offset(y: zeroY)
+                                VStack {
+                                    Spacer(minLength: 0)
+                                    Text("↓\(metric == .usd ? Fmt.usd(scaleNeg) : Fmt.tokens(scaleNeg))")
+                                        .foregroundStyle(negColor)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                }
+                                .frame(height: plotH, alignment: .bottomTrailing)
+                            } else {
+                                VStack {
+                                    Spacer(minLength: 0)
+                                    Text(metric == .usd ? "$0" : "0")
+                                }
+                                .frame(height: plotH, alignment: .bottomTrailing)
+                            }
+                        }
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .foregroundStyle(theme.tertiaryText)
+                        .monospacedDigit()
+                        .frame(width: 48, height: plotH, alignment: .topTrailing)
+                    }
+
+                    if let cell = inspectedCell {
+                        polarityLine(tokens: cell.savedTokens, usd: cell.savedUsd, requests: cell.requests, label: cell.label)
+                        topModelsStrip(cell.topModels)
+                    } else {
+                        polarityLine(tokens: totalWtd, usd: totalUsd, requests: totalReqs, label: "14d net")
                     }
                 }
 
             case .month:
-                let cols = buildWeekColumns(from: cells)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 3) {
-                        ForEach(Array(Self.weekdayHeader.enumerated()), id: \.offset) { _, wd in
-                            Text(wd)
-                                .font(.system(size: 8.5, design: .monospaced))
-                                .foregroundStyle(theme.tertiaryText)
-                                .frame(maxWidth: .infinity)
+                let rows = buildMonthRows(from: cells)
+                let lensSize: CGFloat = 13.5
+                let lensGap: CGFloat = 3
+                let matrixW = lensSize * 7 + lensGap * 6
+                let loupeRadius: CGFloat = max(5, theme.layout == .instrumentation ? 2 : (theme.layout == .hardware ? 4 : 8))
+
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: lensGap) {
+                        HStack(spacing: lensGap) {
+                            ForEach(Array(Self.weekdayHeader.enumerated()), id: \.offset) { _, wd in
+                                Text(wd)
+                                    .font(.system(size: 7.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(theme.tertiaryText)
+                                    .frame(width: lensSize)
+                            }
                         }
-                    }
-                    ForEach(Array(cols.enumerated()), id: \.element.id) { _, week in
-                        HStack(spacing: 3) {
-                            ForEach(week.cells) { cell in
-                                heatmapTile(cell, size: nil, maxPos: maxPos, maxNeg: maxNeg)
-                                    .frame(height: 14)
+                        ForEach(Array(rows.enumerated()), id: \.offset) { _, rowCells in
+                            HStack(spacing: lensGap) {
+                                ForEach(rowCells) { cell in
+                                    jewelLens(
+                                        cell,
+                                        size: lensSize,
+                                        maxPos: maxPos,
+                                        maxNeg: maxNeg,
+                                        isSelected: selectedId == cell.id
+                                    )
+                                }
                             }
                         }
                     }
+                    .frame(width: matrixW, alignment: .leading)
+
+                    // Right: Live Microfiche Inspector Loupe with per-day model drilldown
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let cell = inspectedCell {
+                            let primaryVal = metric == .usd ? cell.savedUsd : cell.savedTokens
+                            let primaryText = metric == .usd ? Fmt.savingsUsd(cell.savedUsd) : Fmt.savingsTokens(cell.savedTokens)
+                            let secondaryVal = metric == .usd ? cell.savedTokens : cell.savedUsd
+                            let secondaryText = metric == .usd ? "\(Fmt.savingsTokens(cell.savedTokens)) wtd" : Fmt.savingsUsd(cell.savedUsd)
+
+                            HStack(spacing: 4) {
+                                Text(cell.label.uppercased())
+                                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(theme.secondaryText)
+                                Spacer(minLength: 2)
+                                Text("\(cell.requests) req")
+                                    .font(.system(size: 8.2, design: .monospaced))
+                                    .foregroundStyle(theme.tertiaryText)
+                                    .monospacedDigit()
+                            }
+
+                            Text(primaryText)
+                                .font(.system(size: 15, weight: theme.bigNumberWeight, design: theme.fontDesign))
+                                .fontWidth(theme.fontWidth)
+                                .foregroundStyle(polarityColor(for: primaryVal, neutral: theme.primaryText))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+
+                            Text(secondaryText)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(polarityColor(for: secondaryVal, neutral: theme.secondaryText))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+
+                            if !cell.topModels.isEmpty {
+                                Rectangle()
+                                    .fill(theme.hairline.opacity(0.8))
+                                    .frame(height: 0.6)
+                                    .padding(.vertical, 1)
+
+                                ForEach(Array(cell.topModels.prefix(2))) { m in
+                                    let mVal = metric == .usd ? m.savedUsd : m.savedTokens
+                                    let mText = metric == .usd ? Fmt.savingsUsd(m.savedUsd) : Fmt.savingsTokens(m.savedTokens)
+                                    HStack(spacing: 4) {
+                                        Text(Fmt.compactModelName(m.model))
+                                            .font(.system(size: 8.3, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(theme.secondaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer(minLength: 2)
+                                        Text(mText)
+                                            .font(.system(size: 8.3, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(polarityColor(for: mVal, neutral: theme.secondaryText))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                    }
+                                }
+                            } else if cell.hasOppositePolarity {
+                                Text("mixed tokens vs USD")
+                                    .font(.system(size: 8, weight: .medium))
+                                    .foregroundStyle(theme.tertiaryText)
+                            } else {
+                                Text(pinnedCellId == cell.id ? "pinned · click to clear" : "click lens to pin")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(theme.tertiaryText)
+                            }
+                        } else {
+                            let primaryVal = metric == .usd ? totalUsd : totalWtd
+                            let primaryText = metric == .usd ? Fmt.savingsUsd(totalUsd) : Fmt.savingsTokens(totalWtd)
+                            let secondaryVal = metric == .usd ? totalWtd : totalUsd
+                            let secondaryText = metric == .usd ? "\(Fmt.savingsTokens(totalWtd)) wtd" : Fmt.savingsUsd(totalUsd)
+
+                            HStack(spacing: 4) {
+                                Text("30D NET")
+                                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(theme.secondaryText)
+                                Spacer(minLength: 2)
+                                Text("\(savedCount) ok · \(costCount) cost")
+                                    .font(.system(size: 8.5, design: .monospaced))
+                                    .foregroundStyle(theme.tertiaryText)
+                                    .monospacedDigit()
+                            }
+
+                            Text(primaryText)
+                                .font(.system(size: 16, weight: theme.bigNumberWeight, design: theme.fontDesign))
+                                .fontWidth(theme.fontWidth)
+                                .foregroundStyle(polarityColor(for: primaryVal, neutral: theme.primaryText))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+
+                            HStack(spacing: 4) {
+                                Text(secondaryText)
+                                    .foregroundStyle(polarityColor(for: secondaryVal, neutral: theme.secondaryText))
+                                Text("· \(totalReqs) req")
+                                    .foregroundStyle(theme.tertiaryText)
+                            }
+                            .font(.system(size: 9.5, weight: .medium))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+
+                            dayBalanceBar(savedDays: savedCount, costDays: costCount, idleDays: idleCount, height: 4.5)
+                                .padding(.top, 2)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
+                    .background(
+                        theme.controlRail.opacity(theme.layout == .editorial ? 0.65 : 0.55),
+                        in: RoundedRectangle(cornerRadius: loupeRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: loupeRadius, style: .continuous)
+                            .strokeBorder(theme.hairline.opacity(0.9), lineWidth: 0.6)
+                    )
                 }
 
             case .year, .all:
                 let cols = buildWeekColumns(from: cells)
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .bottom, spacing: 2.5) {
-                            ForEach(cols) { week in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(week.monthLabel ?? " ")
-                                        .font(.system(size: 8, design: .monospaced))
-                                        .foregroundStyle(theme.tertiaryText)
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: 9, alignment: .leading)
-                                    VStack(spacing: 2) {
-                                        ForEach(week.cells) { cell in
-                                            heatmapTile(cell, size: 9, maxPos: maxPos, maxNeg: maxNeg)
-                                        }
-                                    }
-                                }
-                                .id(week.id)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .bottom, spacing: 4) {
+                        VStack(spacing: 2) {
+                            ForEach(0..<7, id: \.self) { row in
+                                Text(row == 0 ? "M" : (row == 2 ? "W" : (row == 4 ? "F" : " ")))
+                                    .font(.system(size: 7, design: .monospaced))
+                                    .foregroundStyle(theme.tertiaryText)
+                                    .frame(width: 8, height: 9)
                             }
                         }
-                        .padding(.trailing, 14)
-                        .padding(.vertical, 1)
-                    }
-                    .onAppear {
-                        if let lastId = cols.last?.id {
-                            proxy.scrollTo(lastId, anchor: .trailing)
+
+                        ScrollViewReader { proxy in
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(alignment: .bottom, spacing: 2.5) {
+                                    ForEach(cols) { week in
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(week.monthLabel ?? " ")
+                                                .font(.system(size: 7.5, design: .monospaced))
+                                                .foregroundStyle(theme.tertiaryText)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .frame(width: 9, alignment: .leading)
+                                            VStack(spacing: 2) {
+                                                ForEach(week.cells) { cell in
+                                                    jewelLens(
+                                                        cell,
+                                                        size: 9,
+                                                        maxPos: maxPos,
+                                                        maxNeg: maxNeg,
+                                                        isSelected: selectedId == cell.id
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        .id(week.id)
+                                    }
+                                }
+                                .padding(.leading, 8)
+                                .padding(.trailing, 8)
+                                .padding(.vertical, 1)
+                            }
+                            .mask(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .clear, location: 0.0),
+                                        .init(color: .black, location: 0.08),
+                                        .init(color: .black, location: 1.0),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .onAppear {
+                                if let lastId = cols.last?.id {
+                                    proxy.scrollTo(lastId, anchor: .trailing)
+                                }
+                            }
+                            .onChange(of: range) { _, _ in
+                                if let lastId = cols.last?.id {
+                                    proxy.scrollTo(lastId, anchor: .trailing)
+                                }
+                            }
+                            .onChange(of: cols.last?.id) { _, lastId in
+                                if let lastId {
+                                    proxy.scrollTo(lastId, anchor: .trailing)
+                                }
+                            }
                         }
                     }
-                    .onChange(of: range) { _, _ in
-                        if let lastId = cols.last?.id {
-                            proxy.scrollTo(lastId, anchor: .trailing)
-                        }
-                    }
-                    .onChange(of: cols.last?.id) { _, lastId in
-                        if let lastId {
-                            proxy.scrollTo(lastId, anchor: .trailing)
-                        }
+
+                    dayBalanceBar(savedDays: savedCount, costDays: costCount, idleDays: idleCount, height: 3.5)
+
+                    if let cell = inspectedCell {
+                        polarityLine(tokens: cell.savedTokens, usd: cell.savedUsd, requests: cell.requests, label: cell.label)
+                        topModelsStrip(cell.topModels)
+                    } else {
+                        polarityLine(tokens: totalWtd, usd: totalUsd, requests: totalReqs, label: "\(savedCount) ok · \(costCount) cost")
                     }
                 }
             }
 
-            HStack(spacing: 4) {
-                Text(range == .day ? "24h today (local)" : "\(activeCells.first?.label ?? "") → Today")
-                    .font(.system(size: 8.5))
+            HStack(spacing: 5) {
+                Text(range == .day ? "24h local" : "\(activeCells.first?.label ?? "") → Today")
+                    .font(.system(size: 8.2))
                     .foregroundStyle(theme.tertiaryText)
                 Spacer()
-                Text("Cost")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(negColor.opacity(0.85))
-                HStack(spacing: 2) {
-                    ForEach([0.85, 0.55, 0.3], id: \.self) { a in
+                HStack(spacing: 2.5) {
+                    Text("Cost")
+                        .foregroundStyle(negColor.opacity(0.92))
+                    ForEach([0.92, 0.60, 0.34], id: \.self) { a in
                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                             .fill(negColor.opacity(a))
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6.5, height: 6.5)
                     }
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(theme.controlRail)
-                        .frame(width: 7, height: 7)
-                    ForEach([0.3, 0.55, 0.85], id: \.self) { a in
+                    Circle()
+                        .fill(theme.secondaryText.opacity(0.45))
+                        .frame(width: 3, height: 3)
+                        .padding(.horizontal, 1.5)
+                    ForEach([0.34, 0.60, 0.92], id: \.self) { a in
                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                             .fill(theme.live.opacity(a))
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6.5, height: 6.5)
                     }
+                    Text("Saved")
+                        .foregroundStyle(theme.live)
                 }
-                Text("Saved")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(theme.live)
+                .font(.system(size: 8.2, weight: .medium))
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .onDisappear {
             hoveredCellId = nil
+            if initialPinnedCellId == nil {
+                pinnedCellId = nil
+            }
         }
     }
 }

@@ -81,22 +81,64 @@ export function priceMode(ctx?: PriceContext): 'legacy' | 'kosha' {
   return raw.trim().toLowerCase() === 'kosha' ? 'kosha' : 'legacy';
 }
 
+export interface RuntimePriceOverlay {
+  readonly prices: Readonly<Record<string, PriceRow>>;
+  readonly aliases: Readonly<Record<string, string>>;
+  readonly snapshot: string;
+  readonly discoveredAtMs: number;
+  readonly source: string;
+  readonly addedModels: number;
+  readonly updatedModels: number;
+}
+
+let runtimeOverlay: RuntimePriceOverlay | null = null;
 const PRICE_KEY_CACHE = new Map<string, string | null>();
-const PRICE_KEYS = [...Object.keys(PRICES), ...Object.keys(PREVIOUS_PRICES)];
+let PRICE_KEYS = [...Object.keys(PRICES), ...Object.keys(PREVIOUS_PRICES)];
+
+/** Install or clear a runtime Kosha price overlay (Node daemon Day-0 sync). */
+export function setRuntimePriceOverlay(overlay: RuntimePriceOverlay | null): void {
+  runtimeOverlay = overlay;
+  PRICE_KEY_CACHE.clear();
+  if (!overlay) {
+    PRICE_KEYS = [...Object.keys(PRICES), ...Object.keys(PREVIOUS_PRICES)];
+    return;
+  }
+  PRICE_KEYS = [...new Set([
+    ...Object.keys(PRICES),
+    ...Object.keys(PREVIOUS_PRICES),
+    ...Object.keys(overlay.prices),
+  ])];
+}
+
+export function getRuntimePriceOverlay(): RuntimePriceOverlay | null {
+  return runtimeOverlay;
+}
 
 /** The snapshot row for a model: exact normalised id, then a kosha alias, then
  *  the longest snapshot id that prefixes it at a `-` boundary (a `-codex` or
- *  `-latest` variant prices as its base). */
+ *  `-latest` variant prices as its base). Runtime overlay rows take precedence
+ *  for newer/newly discovered ids while preserving compiled `chg` steps and
+ *  `PREVIOUS_PRICES` for `at < FIRST_MISSING_AT`. */
 export function priceRowFor(model: string | null | undefined, at?: number): PriceRow | undefined {
   const id = normalizeModelId(model);
   if (!id) return undefined;
+  const ovPrices = runtimeOverlay?.prices;
+  const ovAliases = runtimeOverlay?.aliases;
   // Cache the most specific key, not its time-dependent price. A missing
   // Realtime variant must still outrank the cheaper base for -latest.
   let key = PRICE_KEY_CACHE.get(id);
   if (key === undefined) {
-    if (Object.hasOwn(PRICES, id) || Object.hasOwn(PREVIOUS_PRICES, id)) key = id;
-    else if (Object.hasOwn(PRICE_ALIASES, id)) key = PRICE_ALIASES[id]!;
-    else {
+    if (
+      (ovPrices && Object.hasOwn(ovPrices, id)) ||
+      Object.hasOwn(PRICES, id) ||
+      Object.hasOwn(PREVIOUS_PRICES, id)
+    ) {
+      key = id;
+    } else if (ovAliases && Object.hasOwn(ovAliases, id)) {
+      key = ovAliases[id]!;
+    } else if (Object.hasOwn(PRICE_ALIASES, id)) {
+      key = PRICE_ALIASES[id]!;
+    } else {
       key = null;
       for (const candidate of PRICE_KEYS) {
         if ((!key || candidate.length > key.length) && id.startsWith(candidate + '-')) key = candidate;
@@ -106,7 +148,12 @@ export function priceRowFor(model: string | null | undefined, at?: number): Pric
   }
   if (!key) return undefined;
   if (at !== undefined && at < FIRST_MISSING_AT && PREVIOUS_PRICES[key]) return PREVIOUS_PRICES[key];
-  return PRICES[key];
+  const ovRow = ovPrices && Object.hasOwn(ovPrices, key) ? ovPrices[key] : undefined;
+  const baseRow = Object.hasOwn(PRICES, key) ? PRICES[key] : undefined;
+  if (!ovRow) return baseRow;
+  if (!baseRow) return ovRow;
+  if (!ovRow.chg && baseRow.chg) return { ...ovRow, chg: baseRow.chg };
+  return ovRow;
 }
 
 /** The row as billed under `ctx`: due dated changes applied, then the band the
@@ -130,13 +177,14 @@ export function effectiveRow(row: PriceRow | undefined, ctx: PriceContext = {}):
     for (const b of r.bands ?? []) if (n > b.at || (b.incl === true && n >= b.at)) band = b;
     if (band && r.in > 0) {
       const k = band.in / r.in;
-      const bandCw1h = band.cwt?.find(([ttl]) => ttl === 3600)?.[1];
+      const bandCw1h = band.cwt?.find(([ttl]) => ttl === 3600)?.[1] ?? band.cw1h;
+      const bandCw = band.cw ?? band.cwt?.[0]?.[1];
       r = {
         ...r,
         in: band.in,
         out: band.out ?? (r.out !== undefined ? r.out * k : undefined),
         cr: band.cr ?? (r.cr !== undefined ? r.cr * k : undefined),
-        cw: band.cwt?.[0]?.[1] ?? (r.cw !== undefined ? r.cw * k : undefined),
+        cw: bandCw ?? (r.cw !== undefined ? r.cw * k : undefined),
         cw1h: bandCw1h ?? (r.cw1h !== undefined ? r.cw1h * k : undefined),
         cwt: band.cwt ?? r.cwt?.map(([ttl, per]) => [ttl, per * k] as [number, number]),
       };
@@ -151,6 +199,7 @@ function writePriceFor(row: PriceRow, ttlSec: number | undefined): number | unde
     const tier3600 = row.cwt?.find(([ttl]) => ttl === 3600)?.[1];
     if (typeof tier3600 === 'number') return tier3600;
     if (typeof row.cw1h === 'number') return row.cw1h;
+    if (row.p === 'anthropic' && row.cwb !== 'as-input' && row.in > 0) return row.in * 2;
   }
   const tiers = row.cwt;
   if (!ttlSec || !tiers || tiers.length === 0) return row.cw;

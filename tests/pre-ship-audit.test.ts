@@ -316,7 +316,8 @@ describe('P0/P1/P2 Pre-Ship Audit Regressions & Novel Algorithms', () => {
     expect(prefersText('claude-opus-5-5', false)).toBe(true);
     expect(readerTier('claude-opus-5-5', false)).toBe('text');
     expect(getCalibratedProfileMatch('claude-opus-5-20261101')?.exact).toBe(false);
-    expect(readerTier('claude-opus-5-20261101', false)).toBe('image');
+    // Uncalibrated Claude 5.x sub-variants fail closed to text even if parent is calibrated.
+    expect(readerTier('claude-opus-5-20261101', false)).toBe('text');
 
     setCalibratedProfile({
       model: 'gemini-4-neon',
