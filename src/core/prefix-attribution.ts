@@ -35,7 +35,7 @@
  * Workers-safe: no Node imports, no Node globals.
  */
 
-import { exchangePrefixLedgerEntry, priorResponsesInput } from './session-state.js';
+import { exchangePrefixLedgerEntry, priorChatInput, priorResponsesInput } from './session-state.js';
 import { tapeHash64Hex, tapeHash64Words } from './prefix-tape.js';
 
 export type PrefixWire = 'anthropic' | 'openai_chat' | 'openai_responses' | 'google';
@@ -183,7 +183,7 @@ function fingerprintParsedRequest(parsed: unknown, wire: PrefixWire): Fingerprin
     tapeHash64Words(unitText(sections.messages[i]), words, (HEADER_UNITS + i) * 2);
   }
   let tailHash: string | undefined;
-  if (wire === 'openai_responses') {
+  if (wire === 'openai_responses' || wire === 'openai_chat') {
     for (let i = storedMessages; i < sections.messages.length; i++) {
       tailHash = tapeHash64Hex((tailHash ?? '') + unitText(sections.messages[i]));
     }
@@ -192,6 +192,30 @@ function fingerprintParsedRequest(parsed: unknown, wire: PrefixWire): Fingerprin
     ok: true,
     fingerprint: { words, storedUnits, totalUnits: HEADER_UNITS + sections.messages.length, tailHash },
   };
+}
+
+/** Only open a larger suffix on a verified append. Protect shared history on a rewind. */
+export function forwardedChatCount(
+  req: { tools?: unknown; messages?: unknown },
+  sessionKey: string,
+  threadKey?: string,
+): number | undefined {
+  if (!Array.isArray(req.messages)) return;
+  const prev = priorChatInput(sessionKey, threadKey);
+  if (prev === 'unverified') return req.messages.length;
+  if (!prev) return;
+  const count = prev.totalUnits - HEADER_UNITS;
+  if (count < 1) return;
+  const prefix = prev.tailHash ? { ...req, messages: req.messages.slice(0, count) } : req;
+  const current = fingerprintParsedRequest(prefix, 'openai_chat');
+  if (!current.ok) return;
+  const diff = firstDivergentUnit(prev, current.fingerprint);
+  if (diff === -1) return Math.min(count, req.messages.length);
+  if (diff === 'beyond_cap') {
+    return count < req.messages.length && prev.tailHash && prev.tailHash === current.fingerprint.tailHash
+      ? count : req.messages.length;
+  }
+  if (diff === current.fingerprint.totalUnits - 1) return req.messages.length - 1;
 }
 
 /** Only open a larger suffix on a verified append. Protect shared history on a rewind. */

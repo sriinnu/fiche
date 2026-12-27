@@ -210,6 +210,17 @@ export function ensureLaunchdSocketShim(
       { stdio: 'pipe' },
     );
     fs.chmodSync(binTmp, 0o700);
+    if (fs.existsSync('/usr/bin/codesign')) {
+      try {
+        execFileSync(
+          '/usr/bin/codesign',
+          ['--force', '--sign', '-', '--identifier', 'com.sriinnu.fiche.launchd-exec', binTmp],
+          { stdio: 'pipe' },
+        );
+      } catch {
+        // Fall back to linker-signed Mach-O if ad-hoc codesign is unavailable.
+      }
+    }
     const binBytes = fs.readFileSync(binTmp);
     const binaryHash = sha256Hex(binBytes);
     fs.renameSync(binTmp, shimPath);

@@ -293,14 +293,216 @@ private struct PrismSparkle: Shape {
 
 @MainActor
 enum FicheMenuBarIcon {
-    private static var cache: [DaemonPhase: NSImage] = [:]
+    private static var templateCache: [DaemonPhase: NSImage] = [:]
+    private static var colorCache: [String: NSImage] = [:]
+
+    /// Returns a full-color living optical aperture `NSImage` (`isTemplate = false`)
+    /// tuned for crisp readability in both light and dark macOS menu bars.
+    /// - `showRail == true`: `22×18pt` with a 2px vertical cache-hit optical gauge.
+    /// - `showRail == false`: `18×18pt` square color icon.
+    static func makeColorIrisImage(
+        state: IrisHealthState,
+        cacheHitRatio: Double?,
+        showRail: Bool
+    ) -> NSImage {
+        let clampedRatio: Double? = cacheHitRatio.map { min(max($0, 0.0), 1.0) }
+        let bucket = clampedRatio.map { Int(($0 * 20.0).rounded()) } ?? -1
+        let key = "\(state)|\(showRail ? 1 : 0)|\(bucket)"
+        if let cached = colorCache[key] {
+            return cached
+        }
+
+        let width: CGFloat = showRail ? 23 : 18
+        let size = NSSize(width: width, height: 18)
+        let img = NSImage(size: size, flipped: true) { _ in
+            let isStopped = state == .stopped
+            let isPaused = state == .paused
+            let ribbonAlpha: CGFloat = isStopped ? 0.36 : (isPaused ? 0.80 : (state == .starting ? 0.72 : 1.0))
+
+            let fillRibbon = { (path: NSBezierPath, colors: [UInt32]) in
+                guard let ctx = NSGraphicsContext.current else { return }
+                // Subtle dark keyline underpass so ribbons stay razor crisp on bright light wallpapers
+                Self.nsColor(0x0F172A).withAlphaComponent(isStopped ? 0.16 : 0.42).setStroke()
+                path.lineWidth = 0.45
+                path.stroke()
+                ctx.saveGraphicsState()
+                path.addClip()
+                let nsColors = colors.map { hex in
+                    let base = Self.nsColor(hex)
+                    return (isStopped ? base.blended(withFraction: 0.78, of: .gray) ?? base : base)
+                        .withAlphaComponent(ribbonAlpha)
+                }
+                let grad = NSGradient(colors: nsColors)
+                grad?.draw(in: path.bounds, angle: 0)
+                ctx.restoreGraphicsState()
+            }
+
+            // Three S-curve optical ribbons
+            let topRibbon = NSBezierPath()
+            topRibbon.move(to: NSPoint(x: 0.8, y: 4.3))
+            topRibbon.line(to: NSPoint(x: 3.5, y: 4.3))
+            topRibbon.curve(to: NSPoint(x: 7.5, y: 6.7), controlPoint1: NSPoint(x: 5.2, y: 4.3), controlPoint2: NSPoint(x: 5.8, y: 6.7))
+            topRibbon.line(to: NSPoint(x: 7.5, y: 7.65))
+            topRibbon.curve(to: NSPoint(x: 3.5, y: 6.0), controlPoint1: NSPoint(x: 5.5, y: 7.65), controlPoint2: NSPoint(x: 4.8, y: 6.0))
+            topRibbon.line(to: NSPoint(x: 0.8, y: 6.0))
+            topRibbon.close()
+            fillRibbon(topRibbon, [0xFF4D5A, 0xFF6B2B, 0xFFB020])
+
+            let midRibbon = NSBezierPath()
+            midRibbon.move(to: NSPoint(x: 0.8, y: 8.15))
+            midRibbon.line(to: NSPoint(x: 3.5, y: 8.15))
+            midRibbon.curve(to: NSPoint(x: 7.5, y: 8.52), controlPoint1: NSPoint(x: 5.2, y: 8.15), controlPoint2: NSPoint(x: 5.8, y: 8.52))
+            midRibbon.line(to: NSPoint(x: 7.5, y: 9.48))
+            midRibbon.curve(to: NSPoint(x: 3.5, y: 9.85), controlPoint1: NSPoint(x: 5.8, y: 9.48), controlPoint2: NSPoint(x: 5.2, y: 9.85))
+            midRibbon.line(to: NSPoint(x: 0.8, y: 9.85))
+            midRibbon.close()
+            fillRibbon(midRibbon, [0x9333EA, 0xC026D3, 0xF43F8E])
+
+            let botRibbon = NSBezierPath()
+            botRibbon.move(to: NSPoint(x: 0.8, y: 12.0))
+            botRibbon.line(to: NSPoint(x: 3.5, y: 12.0))
+            botRibbon.curve(to: NSPoint(x: 7.5, y: 10.35), controlPoint1: NSPoint(x: 4.8, y: 12.0), controlPoint2: NSPoint(x: 5.5, y: 10.35))
+            botRibbon.line(to: NSPoint(x: 7.5, y: 11.3))
+            botRibbon.curve(to: NSPoint(x: 3.5, y: 13.7), controlPoint1: NSPoint(x: 5.8, y: 11.3), controlPoint2: NSPoint(x: 5.2, y: 13.7))
+            botRibbon.line(to: NSPoint(x: 0.8, y: 13.7))
+            botRibbon.close()
+            fillRibbon(botRibbon, [0x06E3F5, 0x0EA5E9, 0x3B82F6])
+
+            // Dual-surface obsidian aperture well so bright colors & crystal pop on light AND dark menu bars
+            let wellRect = NSRect(x: 7.3, y: 3.9, width: 9.8, height: 10.2)
+            let wellPath = NSBezierPath(roundedRect: wellRect, xRadius: 2.0, yRadius: 2.0)
+            Self.nsColor(0x0B0D14).withAlphaComponent(isStopped ? 0.48 : 0.95).setFill()
+            wellPath.fill()
+            Self.nsColor(0x475569).withAlphaComponent(isStopped ? 0.25 : 0.55).setStroke()
+            wellPath.lineWidth = 0.55
+            wellPath.stroke()
+
+            // Crisp microfiche frame with subtle dark outer keyline
+            let frame = NSBezierPath()
+            frame.move(to: NSPoint(x: 8.6, y: 6.6))
+            frame.line(to: NSPoint(x: 8.6, y: 5.4))
+            frame.line(to: NSPoint(x: 15.7, y: 5.4))
+            frame.line(to: NSPoint(x: 15.7, y: 12.6))
+            frame.line(to: NSPoint(x: 8.6, y: 12.6))
+            frame.line(to: NSPoint(x: 8.6, y: 11.4))
+            frame.line(to: NSPoint(x: 7.3, y: 11.4))
+            frame.line(to: NSPoint(x: 7.3, y: 13.9))
+            frame.line(to: NSPoint(x: 17.0, y: 13.9))
+            frame.line(to: NSPoint(x: 17.0, y: 4.1))
+            frame.line(to: NSPoint(x: 7.3, y: 4.1))
+            frame.line(to: NSPoint(x: 7.3, y: 6.6))
+            frame.close()
+            Self.nsColor(0x0F172A).withAlphaComponent(isStopped ? 0.25 : 0.50).setStroke()
+            frame.lineWidth = 0.5
+            frame.stroke()
+            Self.nsColor(0xF8FAFC).withAlphaComponent(isStopped ? 0.50 : 0.98).setFill()
+            frame.fill()
+
+            // Inner Chromatic Iris crystal or pause bars
+            if isPaused {
+                Self.nsColor(0xF8FAFC).setFill()
+                NSBezierPath(roundedRect: NSRect(x: 10.6, y: 6.9, width: 1.25, height: 4.2), xRadius: 0.45, yRadius: 0.45).fill()
+                NSBezierPath(roundedRect: NSRect(x: 12.65, y: 6.9, width: 1.25, height: 4.2), xRadius: 0.45, yRadius: 0.45).fill()
+            } else {
+                let facets: [UInt32]
+                switch state {
+                case .warmingOrBurn:
+                    facets = [0xF59E0B, 0xFDE047, 0xFB923C, 0xF97316, 0xFBBF24, 0xEF4444]
+                case .cliffGlint:
+                    facets = [0x67E8F9, 0xFFFFFF, 0xA5F3FC, 0x38BDF8, 0xFFFFFF, 0x22D3EE]
+                case .stopped:
+                    facets = [0x64748B, 0x94A3B8, 0x64748B, 0x475569, 0x64748B, 0x334155]
+                case .saving, .starting, .paused:
+                    facets = [0xFF5447, 0xFFD166, 0x22D3EE, 0xF43F5E, 0xC084FC, 0x3B82F6]
+                }
+                let crystalAlpha: CGFloat = isStopped ? 0.55 : (state == .starting ? 0.80 : 1.0)
+                let drawColorFacet = { (a: (CGFloat, CGFloat), b: (CGFloat, CGFloat), c: (CGFloat, CGFloat), hex: UInt32) in
+                    let p = NSBezierPath()
+                    p.move(to: NSPoint(x: a.0, y: a.1))
+                    p.line(to: NSPoint(x: b.0, y: b.1))
+                    p.line(to: NSPoint(x: c.0, y: c.1))
+                    p.close()
+                    Self.nsColor(hex).withAlphaComponent(crystalAlpha).setFill()
+                    p.fill()
+                }
+                drawColorFacet((12.15, 6.5), (11.05, 9.0), (9.85, 9.0), facets[0])
+                drawColorFacet((12.15, 6.5), (13.25, 9.0), (11.05, 9.0), facets[1])
+                drawColorFacet((12.15, 6.5), (14.45, 9.0), (13.25, 9.0), facets[2])
+                drawColorFacet((9.85, 9.0), (11.05, 9.0), (12.15, 11.5), facets[3])
+                drawColorFacet((11.05, 9.0), (13.25, 9.0), (12.15, 11.5), facets[4])
+                drawColorFacet((13.25, 9.0), (14.45, 9.0), (12.15, 11.5), facets[5])
+            }
+
+            // Stopped slash with crisp knockout halo
+            if isStopped {
+                let slash = NSBezierPath()
+                slash.move(to: NSPoint(x: 2.0, y: 15.2))
+                slash.line(to: NSPoint(x: 15.9, y: 2.8))
+                slash.lineCapStyle = .round
+                if let ctx = NSGraphicsContext.current {
+                    ctx.saveGraphicsState()
+                    ctx.compositingOperation = .clear
+                    slash.lineWidth = 2.6
+                    NSColor.black.setStroke()
+                    slash.stroke()
+                    ctx.restoreGraphicsState()
+                }
+                slash.lineWidth = 1.35
+                Self.nsColor(0x94A3B8).withAlphaComponent(0.95).setStroke()
+                slash.stroke()
+            }
+
+            // High-visibility Optical Micro-Rail showing attested cache-hit ratio (bottom-up)
+            if showRail {
+                let trackRect = NSRect(x: 18.8, y: 3.9, width: 2.8, height: 10.2)
+                let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: 1.4, yRadius: 1.4)
+                Self.nsColor(0x0B0D14).withAlphaComponent(isStopped ? 0.35 : 0.85).setFill()
+                trackPath.fill()
+                Self.nsColor(0x94A3B8).withAlphaComponent(isStopped ? 0.28 : 0.60).setStroke()
+                trackPath.lineWidth = 0.55
+                trackPath.stroke()
+
+                if !isStopped, let ratio = clampedRatio, ratio > 0 {
+                    let fillH = max(2.0, 9.0 * CGFloat(ratio))
+                    let fillRect = NSRect(x: 19.35, y: 13.5 - fillH, width: 1.7, height: fillH)
+                    let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 0.85, yRadius: 0.85)
+                    let fillColor: UInt32 = (state == .warmingOrBurn || ratio < 0.35)
+                        ? 0xFBBF24
+                        : (ratio >= 0.70 ? 0x34D399 : 0x22D3EE)
+                    Self.nsColor(fillColor).setFill()
+                    fillPath.fill()
+                    // Crisp bright top specular cap on active rail level
+                    let capRect = NSRect(x: 19.35, y: 13.5 - fillH, width: 1.7, height: min(1.0, fillH))
+                    let capPath = NSBezierPath(roundedRect: capRect, xRadius: 0.5, yRadius: 0.5)
+                    Self.nsColor(0xFFFFFF).withAlphaComponent(0.75).setFill()
+                    capPath.fill()
+                }
+            }
+
+            return true
+        }
+
+        img.isTemplate = false
+        if colorCache.count > 128 {
+            colorCache.removeAll()
+        }
+        colorCache[key] = img
+        return img
+    }
+
+    private static func nsColor(_ hex: UInt32) -> NSColor {
+        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(hex & 0xFF) / 255.0
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+    }
 
     /// Returns a crisp 18×18 monochrome template `NSImage` (`isTemplate = true`) matching the
     /// Concept A silhouette (3 optical compression ribbons feeding into the square microfiche
     /// aperture frame with a faceted crystal diamond). macOS tints it automatically in light
     /// and dark menu bars.
     static func makeTemplateImage(phase: DaemonPhase) -> NSImage {
-        if let cached = cache[phase] {
+        if let cached = templateCache[phase] {
             return cached
         }
 
@@ -435,7 +637,7 @@ enum FicheMenuBarIcon {
         }
 
         img.isTemplate = true
-        cache[phase] = img
+        templateCache[phase] = img
         return img
     }
 

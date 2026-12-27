@@ -34,8 +34,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ProxyEvent } from './core/proxy.js';
 import type { TrackEvent } from './core/tracker.js';
-import { anthropicReadRate, anthropicWriteRate5m, estimateBillUsd, inputUsdPerMtok, isPricedModel, priceMode, priceSourceFor, PRICE_SNAPSHOT, resolvePricing, type PriceSource } from './core/pricing.js';
+import { anthropicReadRate, anthropicWriteRate5m, estimateBillUsd, getRuntimePriceOverlay, inputUsdPerMtok, isPricedModel, priceMode, priceSourceFor, PRICE_SNAPSHOT, resolvePricing, type PriceSource } from './core/pricing.js';
 import { imagingHealthIssues } from './core/imaging-health.js';
+import { observeRsiOutcome, resetRsiState, rsiGovernorSummary } from './core/rsi-governor.js';
+import { scheduleRsiSave } from './rsi-store.js';
 import { FICHE_VERSION } from './core/version.js';
 import { CohortAccumulator, type Cohort, type CohortAccumulatorState } from './core/holdout.js';
 import type { BaselineSource } from './core/transform.js';
@@ -677,6 +679,7 @@ export class DashboardState {
   private todayByteOffset = 0;
   private rollupCacheHit = false;
   private rollupLastSealedDate: string | null = null;
+  private preservedPreRotationDays = 0;
   private rollupWriteChain: Promise<void> = Promise.resolve();
   private sealedRecentTail: RecentRow[] | undefined = undefined;
   private sealedWarmth: RollupWarmthSnapshot | undefined = undefined;
@@ -913,6 +916,9 @@ export class DashboardState {
       eventsInode: this.eventsFileInode,
       eventsSizeAtSeal: this.eventsSizeAtSeal,
       todayByteOffset: this.todayByteOffset,
+      ...(this.preservedPreRotationDays > 0
+        ? { preservedPreRotationDays: this.preservedPreRotationDays }
+        : {}),
       days,
       ...(this.sealedRecentTail ? { recentTail: this.sealedRecentTail } : {}),
       ...(this.sealedWarmth ? { warmth: this.sealedWarmth } : {}),
@@ -979,7 +985,11 @@ export class DashboardState {
     }
   }
 
-  private hydrateSealedRollups(rollup: DailyRollupFile, beforeDateKey: string): void {
+  private hydrateSealedRollups(
+    rollup: DailyRollupFile,
+    beforeDateKey: string,
+    options?: { daysOnly?: boolean },
+  ): void {
     const sortedEntries = Object.entries(rollup.days)
       .filter(([dateKey]) => dateKey < beforeDateKey)
       .sort((a, b) => a[0].localeCompare(b[0]));
@@ -1015,6 +1025,7 @@ export class DashboardState {
       }
       this.budgetExceededEvents += rec.budgetExceededEvents;
     }
+    if (options?.daysOnly) return;
     if (rollup.warmth) {
       for (const [k, v] of rollup.warmth.baseline) {
         this.lruSet(this.baselineWarmth, k, { ...v }, DashboardState.SESSION_CAP);
@@ -1161,6 +1172,7 @@ export class DashboardState {
     prefixAttribution?: string;
     stageMs?: Record<string, number>;
     budgetExceeded?: boolean;
+    transformMs?: number;
     measurement?: {
       textChars: number;
       thinkingChars: number;
@@ -1503,6 +1515,21 @@ export class DashboardState {
       }
     }
 
+    if (haveUsage && args.model) {
+      observeRsiOutcome({
+        model: args.model,
+        compressed,
+        imaged: opticalCompressed,
+        weightedSaved: creditSaving && dollarEligible ? baselineInputEff - actualInputEff : 0,
+        rawBaseline: creditRawSaving ? rawBaseline : (rawInputTokens ?? rawActual),
+        cliffSavedUsd: cliffUsd > 0 ? cliffUsd : undefined,
+        ficheBust: prefixAttribution === 'fiche',
+        budgetExceeded: args.budgetExceeded === true,
+        transformMs: args.transformMs,
+        nowMs: eventMs,
+      });
+    }
+
     if (measurement) {
       for (const tTarget of totalsTargets) {
         tTarget.textCharsMeasured += measurement.textChars;
@@ -1765,7 +1792,7 @@ export class DashboardState {
         DashboardState.CACHE_TTL_SEC,
         prefixShaNow,
         toolsShaNow,
-        { pxPrefixSha: info?.cachePrefixSha8, model: ev.model },
+        { pxPrefixSha: info?.cachePrefixSha8, model: ev.model, cacheCreateTokens: cc },
       );
       const readRateNow = anthropicReadRate(ev.model);
       baselineInputEff = creditSaving
@@ -1816,7 +1843,7 @@ export class DashboardState {
           sidNow,
           {
             ts: completionSec,
-            cacheable: cacheable > 0 ? cacheable : (warmthPrev?.cacheable ?? 0),
+            cacheable: probeOk && cacheable > 0 ? cacheable : (warmthPrev?.cacheable ?? 0),
             prefixSha: prefixShaNow ?? warmthPrev?.prefixSha,
             toolsSha: toolsShaNow ?? warmthPrev?.toolsSha,
             pxPrefixSha: info?.cachePrefixSha8 ?? warmthPrev?.pxPrefixSha,
@@ -1930,8 +1957,10 @@ export class DashboardState {
       prefixAttribution: info?.prefixAttribution,
       stageMs: info?.stageMs,
       budgetExceeded: info?.transformBudgetExceeded,
+      transformMs: ev.transformMs,
       measurement: ev.measurement,
     });
+    scheduleRsiSave();
 
     const row: RecentRow = {
       ts: eventMs / 1000,
@@ -1964,7 +1993,7 @@ export class DashboardState {
    *  line-by-line to restore full lifetime, per-model, daily, and active-session
    *  accumulators across restarts while keeping `recent` & `contextHistory`
    *  bounded to `RECENT_CAP`. */
-  async replay(filePath: string): Promise<void> {
+  async replay(filePath: string, options?: { forceRebuild?: boolean }): Promise<void> {
     const todayKey = localDateKey(Date.now());
     let replayLiveDateKey = todayKey;
     this.activeDateKey = todayKey;
@@ -1995,6 +2024,7 @@ export class DashboardState {
     this.hourlyTodayOtherSupported = Array.from({ length: 24 }, () => false);
     this.rollupCacheHit = false;
     this.rollupLastSealedDate = null;
+    this.preservedPreRotationDays = 0;
     this.todayByteOffset = 0;
     this.sealedRecentTail = undefined;
     this.sealedWarmth = undefined;
@@ -2013,16 +2043,21 @@ export class DashboardState {
       this.eventsSizeAtSeal = 0;
     }
 
-    const existingRollup = loadDailyRollupFile(
-      this.rollupFilePath,
-      priceMode(),
-      currentLocalTimeZone(),
-    );
+    const existingRollup = options?.forceRebuild
+      ? null
+      : loadDailyRollupFile(
+          this.rollupFilePath,
+          priceMode(),
+          currentLocalTimeZone(),
+        );
     const canHydrateSealed = Boolean(
       existingRollup &&
       existingRollup.lastSealedDate &&
       existingRollup.lastSealedDate < todayKey,
     );
+    if (!canHydrateSealed) {
+      resetRsiState();
+    }
     const offsetAtBoundary = Boolean(
       canHydrateSealed &&
       existingRollup &&
@@ -2037,6 +2072,7 @@ export class DashboardState {
     let seedRecentFromRollup: RecentRow[] = [];
     if (canHydrateSealed && existingRollup) {
       this.hydrateSealedRollups(existingRollup, todayKey);
+      this.preservedPreRotationDays = existingRollup.preservedPreRotationDays ?? 0;
       this.rollupCacheHit = true;
       this.todayByteOffset = canSeekOffset ? existingRollup.todayByteOffset : 0;
       if (Array.isArray(existingRollup.recentTail)) {
@@ -2044,10 +2080,65 @@ export class DashboardState {
           (r): r is RecentRow => Boolean(r && typeof r === 'object' && typeof (r as RecentRow).ts === 'number'),
         );
       }
+    } else {
+      // Lossless pre-rotation carry-forward: when upgrading accounting versions
+      // or forcing a reaudit, preserve sealed days that rotated out of events.jsonl*
+      // while rebuilding every complete on-disk day under current math & pricing.
+      const priorRollup = loadDailyRollupFile(
+        this.rollupFilePath,
+        priceMode(),
+        currentLocalTimeZone(),
+        { allowOlderAccountingVersion: true },
+      );
+      if (priorRollup && Object.keys(priorRollup.days).length > 0) {
+        let firstEventMs: number | null = null;
+        let firstFromRotated = false;
+        for (const cand of [`${filePath}.1`, filePath]) {
+          try {
+            const fd = fs.openSync(cand, 'r');
+            try {
+              const buf = Buffer.alloc(16 * 1024);
+              const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+              const text = buf.subarray(0, bytesRead).toString('utf8');
+              for (const line of text.split('\n')) {
+                if (!line.trim()) continue;
+                try {
+                  const obj = JSON.parse(line) as { ts?: unknown };
+                  if (typeof obj.ts === 'string') {
+                    const ms = Date.parse(obj.ts);
+                    if (Number.isFinite(ms)) {
+                      firstEventMs = ms;
+                      firstFromRotated = cand === `${filePath}.1`;
+                      break;
+                    }
+                  }
+                } catch {
+                  // skip truncated/bad first line
+                }
+              }
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch {
+            continue;
+          }
+          if (firstEventMs !== null) break;
+        }
+        if (firstEventMs !== null) {
+          const firstDiskDate = localDateKey(firstEventMs);
+          const midDayRotated =
+            firstFromRotated &&
+            Boolean(priorRollup.days[firstDiskDate]) &&
+            localDateKey(firstEventMs - 30 * 60_000) === firstDiskDate;
+          const cutoffBefore = midDayRotated ? `${firstDiskDate}\uffff` : firstDiskDate;
+          this.hydrateSealedRollups(priorRollup, cutoffBefore, { daysOnly: true });
+          this.preservedPreRotationDays = this.sealedDays.size;
+        }
+      }
     }
 
     const candidates = canSeekOffset ? [filePath] : [`${filePath}.1`, filePath];
-    let anyReadable = canHydrateSealed;
+    let anyReadable = canHydrateSealed || this.preservedPreRotationDays > 0;
     const finiteNum = (v: unknown, fallback = 0): number =>
       typeof v === 'number' && Number.isFinite(v) ? v : fallback;
     const finiteOptNum = (v: unknown): number | undefined =>
@@ -2121,6 +2212,9 @@ export class DashboardState {
           const eventMs = parsedMs;
           const eventDateKey = localDateKey(eventMs);
           if (canHydrateSealed && existingRollup?.lastSealedDate && eventDateKey <= existingRollup.lastSealedDate) {
+            continue;
+          }
+          if (this.sealedDays.has(eventDateKey)) {
             continue;
           }
           if (eventDateKey > replayLiveDateKey) {
@@ -2376,7 +2470,7 @@ export class DashboardState {
               DashboardState.CACHE_TTL_SEC,
               prefixShaR,
               toolsShaR,
-              { pxPrefixSha: t.cache_prefix_sha8, model: t.model },
+              { pxPrefixSha: t.cache_prefix_sha8, model: t.model, cacheCreateTokens: cc },
             );
             baselineInputEff = creditSaving
               ? computeBaselineInputEffWithCacheTier(
@@ -2426,7 +2520,7 @@ export class DashboardState {
                 sidR,
                 {
                   ts: completionSecR,
-                  cacheable: cacheable > 0 ? cacheable : (warmthPrevR?.cacheable ?? 0),
+                  cacheable: probeOk && cacheable > 0 ? cacheable : (warmthPrevR?.cacheable ?? 0),
                   prefixSha: prefixShaR ?? warmthPrevR?.prefixSha,
                   toolsSha: toolsShaR ?? warmthPrevR?.toolsSha,
                   pxPrefixSha: t.cache_prefix_sha8 ?? warmthPrevR?.pxPrefixSha,
@@ -2517,6 +2611,7 @@ export class DashboardState {
             prefixAttribution: t.prefix_attribution,
             stageMs: t.stage_ms,
             budgetExceeded: t.transform_budget_exceeded,
+            transformMs: t.transform_ms,
             measurement,
             replayDayCollector,
             liveDateKey: replayLiveDateKey,
@@ -2839,14 +2934,33 @@ export class DashboardState {
       otherSupported: boolean,
     ) => {
       const sum = emptyDailyBucket();
+      const slices: Array<{ model: string; requests: number; saved_tokens: number; saved_usd: number }> = [];
       if (byModelMap) {
         for (const [model, b] of byModelMap) {
           if (!this.isModelIncludedInStats(model, b.textHygieneSavedTokens, otherSupported)) {
             continue;
           }
           addDailyBucketInPlace(sum, b);
+          if (b.requests > 0) {
+            const mSavedTok = b.baselineInputWeighted - b.actualInputWeighted;
+            const mPricedSavedTok = b.pricedBaselineInputWeighted - b.pricedActualInputWeighted;
+            const mUsd = priceMode() === 'kosha'
+              ? b.pricedSavedUsd
+              : (mPricedSavedTok * ASSUMED_INPUT_USD_PER_MTOK) / 1e6;
+            slices.push({
+              model: model || 'unknown',
+              requests: b.requests,
+              saved_tokens: round4(mSavedTok),
+              saved_usd: round6(mUsd),
+            });
+          }
         }
       }
+      slices.sort((a, b) =>
+        Math.abs(b.saved_usd) !== Math.abs(a.saved_usd)
+          ? Math.abs(b.saved_usd) - Math.abs(a.saved_usd)
+          : Math.abs(b.saved_tokens) - Math.abs(a.saved_tokens),
+      );
       const savedTok = sum.baselineInputWeighted - sum.actualInputWeighted;
       const pricedSavedTok = sum.pricedBaselineInputWeighted - sum.pricedActualInputWeighted;
       const usd = priceMode() === 'kosha'
@@ -2864,6 +2978,7 @@ export class DashboardState {
         saved_pct: sum.baselineInputWeighted > 0 ? round6((savedTok / sum.baselineInputWeighted) * 100) : 0,
         saved_usd: round6(usd),
         cliff_saved_usd: round4(sum.cliffSavedUsd),
+        ...(slices.length > 0 ? { top_models: slices.slice(0, 4) } : {}),
       };
     };
 
@@ -2904,6 +3019,9 @@ export class DashboardState {
       last_sealed_date: this.rollupLastSealedDate,
       live_date: this.activeDateKey,
       cache_hit: this.rollupCacheHit,
+      ...(this.preservedPreRotationDays > 0
+        ? { preserved_pre_rotation_days: this.preservedPreRotationDays }
+        : {}),
     };
 
     type ModelStatsWithPricing = ModelStatsPayload & {
@@ -3026,6 +3144,9 @@ export class DashboardState {
         source: 'docs.anthropic.com/en/docs/about-claude/pricing (verified 2026-05-19)',
         price_mode: priceMode(),
         price_snapshot: PRICE_SNAPSHOT,
+        runtime_overlay_snapshot: getRuntimePriceOverlay()?.snapshot ?? null,
+        runtime_overlay_added_models: getRuntimePriceOverlay()?.addedModels ?? 0,
+        runtime_overlay_updated_models: getRuntimePriceOverlay()?.updatedModels ?? 0,
         usd_priced_requests: totals.usdPricedRequests,
         usd_unpriced_requests: totals.usdUnpricedRequests,
       },
@@ -3049,6 +3170,7 @@ export class DashboardState {
       stage_latency_ms: summarizeStageLatencies(this.stageLatencies),
       budget_exceeded_events: this.budgetExceededEvents,
       imaging_health: imagingHealthIssues(),
+      rsi_governor: rsiGovernorSummary(),
       cliff_avoided_events: totals.cliffAvoidedEvents,
       cliff_saved_usd: round4(totals.cliffSavedUsd),
       uptime_sec: uptimeSec,
@@ -3375,6 +3497,13 @@ export class DashboardState {
       active_requests: Math.max(0, this.hooks.getActiveRequests?.() ?? 0),
       compression_enabled: this.compressionEnabled,
       price_mode: priceMode(),
+      runtime_overlay: getRuntimePriceOverlay()
+        ? {
+            snapshot: getRuntimePriceOverlay()!.snapshot,
+            added_models: getRuntimePriceOverlay()!.addedModels,
+            updated_models: getRuntimePriceOverlay()!.updatedModels,
+          }
+        : null,
       allowed_models: getAllowedModelBases(),
       enabled_providers: getEnabledProviders(),
       events_file: this.paths?.eventsFile ?? null,
@@ -3565,6 +3694,41 @@ export class DashboardState {
     const plugins = mergeStagePlugins([], this.pluginOverrides);
     const plugin = plugins.find((p) => p.id === id)!;
     return jsonResponse({ plugin, plugins });
+  }
+
+  /** POST /api/ledger/reaudit — rebuild daily rollups from events.jsonl* under current pricing/accounting. */
+  async handleLedgerReaudit(): Promise<Response> {
+    if (!this.paths?.eventsFile) {
+      return jsonResponse({ error: 'events_file not configured' }, 400);
+    }
+    const before = (await this.serveStats().json()) as {
+      requests: number;
+      saved_input_tokens: number;
+      saved_usd: number;
+      pricing_assumptions?: { usd_unpriced_requests?: number };
+    };
+    await this.replay(this.paths.eventsFile, { forceRebuild: true });
+    const after = (await this.serveStats().json()) as {
+      requests: number;
+      saved_input_tokens: number;
+      saved_usd: number;
+      pricing_assumptions?: { usd_unpriced_requests?: number };
+    };
+    return jsonResponse({
+      ok: true,
+      accounting_version: DAILY_ROLLUP_ACCOUNTING_VERSION,
+      sealed_days: this.sealedDays.size,
+      requests: after.requests,
+      saved_input_tokens: after.saved_input_tokens,
+      saved_usd: after.saved_usd,
+      usd_unpriced_requests: after.pricing_assumptions?.usd_unpriced_requests ?? 0,
+      before: {
+        requests: before.requests,
+        saved_input_tokens: before.saved_input_tokens,
+        saved_usd: before.saved_usd,
+        usd_unpriced_requests: before.pricing_assumptions?.usd_unpriced_requests ?? 0,
+      },
+    });
   }
 
   /** POST /api/shutdown — initiate graceful daemon shutdown. */
@@ -3903,6 +4067,7 @@ export type DashboardRoute =
   | { kind: 'api-providers' } // /api/providers (GET/POST) — opt-in provider scope control
   | { kind: 'api-plugins' } // /api/plugins (GET/POST) — pipeline stages & skills registry
   | { kind: 'api-shutdown' } // /api/shutdown (POST) — graceful daemon shutdown
+  | { kind: 'api-ledger-reaudit' } // /api/ledger/reaudit (POST) — rebuild daily rollups
   | { kind: 'api-image-source' } // /api/image-source[?id=N] — source text behind a rendered PNG
   | { kind: 'api-mmu-stats' } // /api/mmu/stats — Context-MMU counters & page index
   | { kind: 'api-mmu-page' } // /api/mmu/page — Context-MMU page deref/search
@@ -3929,6 +4094,7 @@ export function dashboardPath(pathname: string): DashboardRoute | null {
   if (pathname === '/api/providers') return { kind: 'api-providers' };
   if (pathname === '/api/plugins') return { kind: 'api-plugins' };
   if (pathname === '/api/shutdown') return { kind: 'api-shutdown' };
+  if (pathname === '/api/ledger/reaudit') return { kind: 'api-ledger-reaudit' };
   if (pathname === '/api/image-source') return { kind: 'api-image-source' };
   if (pathname === '/api/mmu/stats') return { kind: 'api-mmu-stats' };
   if (pathname === '/api/mmu/page') return { kind: 'api-mmu-page' };
@@ -3946,6 +4112,7 @@ export function isDashboardMutation(route: DashboardRoute, method: string): bool
     || route.kind === 'api-providers'
     || route.kind === 'api-plugins'
     || route.kind === 'api-shutdown'
+    || route.kind === 'api-ledger-reaudit'
     || (route.kind === 'fragment' && (route.name === 'toggle' || route.name === 'models' || route.name === 'plugins'))
   );
 }
@@ -4094,6 +4261,9 @@ export async function dispatchDashboard(
     case 'api-shutdown':
       if (method !== 'POST') return methodNotAllowed('POST');
       return dashboard.handleShutdown();
+    case 'api-ledger-reaudit':
+      if (method !== 'POST') return methodNotAllowed('POST');
+      return dashboard.handleLedgerReaudit();
     case 'api-mmu-stats':
       if (method !== 'GET') return methodNotAllowed('GET');
       return dashboard.serveMmuStats(

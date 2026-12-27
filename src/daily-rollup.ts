@@ -6,7 +6,7 @@ import type { OpenAIWarmthPrev } from './core/openai-savings.js';
 
 export const DAILY_ROLLUP_FORMAT = 2;
 /** Bump whenever counterfactual / USD math changes so stale rollups rebuild cleanly once. */
-export const DAILY_ROLLUP_ACCOUNTING_VERSION = 2;
+export const DAILY_ROLLUP_ACCOUNTING_VERSION = 3;
 
 export function currentLocalTimeZone(): string {
   try {
@@ -236,6 +236,7 @@ export interface DailyRollupFile {
   eventsInode: number | null;
   eventsSizeAtSeal: number;
   todayByteOffset: number;
+  preservedPreRotationDays?: number;
   days: Record<string, SealedDayRecord>;
   recentTail?: unknown[];
   warmth?: RollupWarmthSnapshot;
@@ -442,13 +443,20 @@ export function loadDailyRollupFile(
   rollupPath: string,
   expectedPriceMode: string,
   expectedTimeZone: string = currentLocalTimeZone(),
+  options?: { allowOlderAccountingVersion?: boolean },
 ): DailyRollupFile | null {
   try {
     const raw = fs.readFileSync(rollupPath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
     if (!isPlainRecord(parsed)) return null;
     if (parsed.format !== DAILY_ROLLUP_FORMAT) return null;
-    if (parsed.accountingVersion !== DAILY_ROLLUP_ACCOUNTING_VERSION) return null;
+    const versionOk = options?.allowOlderAccountingVersion
+      ? typeof parsed.accountingVersion === 'number' &&
+        Number.isFinite(parsed.accountingVersion) &&
+        parsed.accountingVersion >= 1 &&
+        parsed.accountingVersion <= DAILY_ROLLUP_ACCOUNTING_VERSION
+      : parsed.accountingVersion === DAILY_ROLLUP_ACCOUNTING_VERSION;
+    if (!versionOk) return null;
     if (parsed.priceMode !== expectedPriceMode) return null;
     if (typeof parsed.timeZone !== 'string' || parsed.timeZone !== expectedTimeZone) return null;
 
@@ -535,16 +543,23 @@ export function loadDailyRollupFile(
           .filter((x): x is [string, SessionTotals] => x !== null)
       : undefined;
     const stageLatencies = sanitizeStageLatencies(parsed.stageLatencies);
+    const preservedPreRotationDays =
+      typeof parsed.preservedPreRotationDays === 'number' &&
+      Number.isFinite(parsed.preservedPreRotationDays) &&
+      parsed.preservedPreRotationDays >= 0
+        ? Math.floor(parsed.preservedPreRotationDays)
+        : undefined;
 
     return {
       format: DAILY_ROLLUP_FORMAT,
-      accountingVersion: DAILY_ROLLUP_ACCOUNTING_VERSION,
+      accountingVersion: parsed.accountingVersion as number,
       priceMode: expectedPriceMode,
       timeZone: expectedTimeZone,
       lastSealedDate,
       eventsInode,
       eventsSizeAtSeal,
       todayByteOffset,
+      ...(preservedPreRotationDays !== undefined ? { preservedPreRotationDays } : {}),
       days,
       ...(recentTail ? { recentTail } : {}),
       ...(warmth ? { warmth } : {}),

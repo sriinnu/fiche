@@ -21,6 +21,7 @@ import { factSheetText } from './factsheet.js';
 import { gptTokenCount, hasLongUnbrokenBpeChunk } from './gpt-tokens.js';
 import { resetGlobalPrefixTape } from './prefix-tape.js';
 import { evaluateCliffAvoidance, isImplicitAutoCacheModel, priceMode, resolvePriceRates } from './pricing.js';
+import { evaluateRsiPolicy } from './rsi-governor.js';
 import { hasSealedEpochKey, isCacheCircuitBreakerOpen, recordSealedEpochKey } from './session-state.js';
 
 export interface CacheBreakpointMarker {
@@ -1101,12 +1102,27 @@ export function planAndApplyTextEpochs(args: TextEpochPlanArgs): TextEpochPlanRe
       !hasBreakpoints &&
       !(effectiveTtlSec !== undefined && effectiveTtlSec >= 3600);
     const cliffWins = Boolean(cliff?.crossesCliff && cliff.netSingleTurnUsd > 0) || stickyCliffActive;
+    const rsiPolicy = evaluateRsiPolicy(args.model, {
+      ttlSec: effectiveTtlSec,
+      promptTokensEst: runningPrompt,
+    });
+    if (
+      !alreadySealed &&
+      args.sessionCacheCold !== true &&
+      args.maxPaybackReads === undefined &&
+      rsiPolicy.ficheBustRate > 0.05 &&
+      downstreamCachedTokens > 4_000 &&
+      !cliffWins &&
+      !coalescedInWave
+    ) {
+      continue;
+    }
     let effectiveMaxPayback =
       args.maxPaybackReads !== undefined
         ? maxPayback
         : computeHorizonPaybackLimit({
             turnsObserved,
-            baseMaxPayback: maxPayback,
+            baseMaxPayback: args.sessionCacheCold === true ? maxPayback : Math.min(maxPayback, rsiPolicy.maxPaybackReads),
             downstreamCachedTokens,
             frontierOnly,
             ttlSec: effectiveTtlSec,
@@ -1114,6 +1130,9 @@ export function planAndApplyTextEpochs(args: TextEpochPlanArgs): TextEpochPlanRe
             ewmaHitRatio: args.ewmaHitRatio,
             writeRate: effectiveWriteRate,
           });
+    if (args.maxPaybackReads === undefined && args.sessionCacheCold !== true) {
+      effectiveMaxPayback = Math.min(effectiveMaxPayback, rsiPolicy.maxPaybackReads);
+    }
     if (
       args.maxPaybackReads === undefined &&
       effectiveTtlSec !== undefined &&

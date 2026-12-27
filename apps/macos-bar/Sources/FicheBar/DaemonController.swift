@@ -14,6 +14,7 @@ private enum DefaultsKey {
     static let daemonPort = "daemonPort"
     static let pollIntervalSeconds = "pollIntervalSeconds"
     static let theme = "ficheBarTheme"
+    static let menuBarStyle = "ficheBarMenuBarStyle"
 }
 
 private enum FicheExecutable: Sendable {
@@ -163,6 +164,14 @@ final class DaemonController: ObservableObject {
         }
     }
 
+    @Published var menuBarStyle: MenuBarStyle {
+        didSet {
+            if !isPreview {
+                UserDefaults.standard.set(menuBarStyle.rawValue, forKey: DefaultsKey.menuBarStyle)
+            }
+        }
+    }
+
     // Preserved Popover UI state across close/reopen
     @Published var selectedTab: PopoverTab = .activity
     @Published var heroScope: HeroScope = .lifetime
@@ -280,6 +289,7 @@ final class DaemonController: ObservableObject {
         self.daemonPort = (1024...65_535).contains(storedPort) ? storedPort : 47_821
         self.pollIntervalSeconds = storedInterval >= 1.0 ? min(storedInterval, 60.0) : 3.0
         self.themeID = ThemeID(rawValue: defaults.string(forKey: DefaultsKey.theme) ?? "") ?? .editorial
+        self.menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: DefaultsKey.menuBarStyle) ?? "") ?? .colorIrisRail
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 5.0
@@ -300,6 +310,7 @@ final class DaemonController: ObservableObject {
         self.daemonPort = 47_821
         self.pollIntervalSeconds = 3.0
         self.themeID = previewTheme
+        self.menuBarStyle = .colorIrisRail
         self.selectedTab = initialTab
         self.session = URLSession(configuration: .ephemeral)
         self.phase = .live
@@ -321,118 +332,252 @@ final class DaemonController: ObservableObject {
           "uptime_sec": 528,
           "compression_enabled": true,
           "price_mode": "kosha",
+          "runtime_overlay": {
+            "snapshot": "kosha schema 1 discovered preview",
+            "added_models": 7,
+            "updated_models": 7
+          },
           "allowed_models": ["gemini-4-argon-high", "claude-fable-5", "gpt-6.2-astra", "claude-opus-5-5", "deepseek", "kimi", "glm", "grok"]
         }
         """
-        let statsJSON = """
-        {
-          "requests": 14,
-          "compressed_requests": 7,
-          "imaged_requests": 7,
-          "text_compressed_requests": 0,
-          "passthrough": 7,
-          "baseline_input_weighted": 88420,
-          "actual_input_weighted": 36140,
-          "saved_input_tokens": 52280,
-          "raw_saved_tokens": 123500,
-          "saved_pct": 59.1,
-          "saved_usd": 0.142,
-          "cliff_avoided_events": 0,
-          "cliff_saved_usd": 0,
-          "uptime_sec": 528,
-          "compression_enabled": true,
-          "render_cache": {
-            "entries": 4,
-            "bytes": 548743,
-            "max_bytes": 67108864,
-            "hits": 8,
-            "misses": 4,
-            "evictions": 0,
-            "oversized": 0
-          },
-          "today": {
-            "date": "2026-11-22",
-            "requests": 5,
-            "compressed": 4,
-            "imaged": 4,
-            "text_compressed": 0,
-            "baseline_input_weighted": 31200,
-            "actual_input_weighted": 12800,
-            "saved_tokens": 18400,
-            "raw_saved_tokens": 41200,
-            "saved_pct": 59.0,
-            "saved_usd": 0.048,
-            "cliff_saved_usd": 0,
-            "is_today": true
-          },
-          "daily": [
-            {"date":"2026-11-09","requests":0,"compressed":0,"imaged":0,"text_compressed":0,"baseline_input_weighted":0,"actual_input_weighted":0,"saved_tokens":0,"raw_saved_tokens":0,"saved_pct":0,"saved_usd":0,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-10","requests":4,"compressed":3,"imaged":3,"text_compressed":0,"baseline_input_weighted":18000,"actual_input_weighted":8200,"saved_tokens":9800,"raw_saved_tokens":21000,"saved_pct":54.4,"saved_usd":0.025,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-11","requests":6,"compressed":5,"imaged":4,"text_compressed":1,"baseline_input_weighted":28000,"actual_input_weighted":11200,"saved_tokens":16800,"raw_saved_tokens":34500,"saved_pct":60.0,"saved_usd":0.042,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-12","requests":3,"compressed":2,"imaged":2,"text_compressed":0,"baseline_input_weighted":12000,"actual_input_weighted":5600,"saved_tokens":6400,"raw_saved_tokens":14200,"saved_pct":53.3,"saved_usd":0.016,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-13","requests":0,"compressed":0,"imaged":0,"text_compressed":0,"baseline_input_weighted":0,"actual_input_weighted":0,"saved_tokens":0,"raw_saved_tokens":0,"saved_pct":0,"saved_usd":0,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-14","requests":8,"compressed":6,"imaged":5,"text_compressed":1,"baseline_input_weighted":42000,"actual_input_weighted":16400,"saved_tokens":25600,"raw_saved_tokens":58000,"saved_pct":61.0,"saved_usd":0.068,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-15","requests":5,"compressed":4,"imaged":3,"text_compressed":1,"baseline_input_weighted":24000,"actual_input_weighted":9800,"saved_tokens":14200,"raw_saved_tokens":31000,"saved_pct":59.2,"saved_usd":0.036,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-16","requests":7,"compressed":5,"imaged":4,"text_compressed":1,"baseline_input_weighted":35000,"actual_input_weighted":14000,"saved_tokens":21000,"raw_saved_tokens":46000,"saved_pct":60.0,"saved_usd":0.055,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-17","requests":9,"compressed":7,"imaged":6,"text_compressed":1,"baseline_input_weighted":48000,"actual_input_weighted":18900,"saved_tokens":29100,"raw_saved_tokens":64000,"saved_pct":60.6,"saved_usd":0.079,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-18","requests":4,"compressed":3,"imaged":2,"text_compressed":1,"baseline_input_weighted":19000,"actual_input_weighted":8100,"saved_tokens":10900,"raw_saved_tokens":24500,"saved_pct":57.4,"saved_usd":0.029,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-19","requests":11,"compressed":9,"imaged":7,"text_compressed":2,"baseline_input_weighted":61000,"actual_input_weighted":22500,"saved_tokens":38500,"raw_saved_tokens":89000,"saved_pct":63.1,"saved_usd":0.108,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-20","requests":6,"compressed":5,"imaged":4,"text_compressed":1,"baseline_input_weighted":29000,"actual_input_weighted":11900,"saved_tokens":17100,"raw_saved_tokens":38000,"saved_pct":59.0,"saved_usd":0.044,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-21","requests":9,"compressed":7,"imaged":7,"text_compressed":0,"baseline_input_weighted":57220,"actual_input_weighted":23340,"saved_tokens":33880,"raw_saved_tokens":82300,"saved_pct":59.2,"saved_usd":0.094,"cliff_saved_usd":0,"is_today":false},
-            {"date":"2026-11-22","requests":5,"compressed":4,"imaged":4,"text_compressed":0,"baseline_input_weighted":31200,"actual_input_weighted":12800,"saved_tokens":18400,"raw_saved_tokens":41200,"saved_pct":59.0,"saved_usd":0.048,"cliff_saved_usd":0,"is_today":true}
-          ],
-          "by_model": {
-            "gemini-4-argon-high": {
-              "requests": 7,
-              "compressed": 7,
-              "imaged": 7,
-              "text_compressed": 0,
-              "baseline_input_weighted": 57220,
-              "actual_input_weighted": 23340,
-              "saved_tokens": 33880,
-              "raw_saved_tokens": 82300,
-              "saved_pct": 59.2,
-              "saved_usd": 0.094,
-              "cliff_avoided_events": 0,
-              "cliff_saved_usd": 0
-            },
-            "claude-opus-5": {
-              "requests": 4,
-              "compressed": 4,
-              "imaged": 0,
-              "text_compressed": 4,
-              "baseline_input_weighted": 31200,
-              "actual_input_weighted": 12800,
-              "saved_tokens": 18400,
-              "raw_saved_tokens": 41200,
-              "saved_pct": 59.0,
-              "saved_usd": 0.048,
-              "cliff_avoided_events": 0,
-              "cliff_saved_usd": 0
-            },
-            "gemini-4-neon-high": {
-              "requests": 3,
-              "compressed": 0,
-              "imaged": 0,
-              "text_compressed": 0,
-              "baseline_input_weighted": 0,
-              "actual_input_weighted": 0,
-              "saved_tokens": 0,
-              "raw_saved_tokens": 0,
-              "saved_pct": 0,
-              "saved_usd": 0,
-              "cliff_avoided_events": 0,
-              "cliff_saved_usd": 0
-            }
-          }
+        let previewCal = Calendar(identifier: .gregorian)
+        let previewDf = DateFormatter()
+        previewDf.calendar = previewCal
+        previewDf.locale = Locale(identifier: "en_US_POSIX")
+        previewDf.timeZone = .autoupdatingCurrent
+        previewDf.dateFormat = "yyyy-MM-dd"
+        let previewToday = previewCal.startOfDay(for: Date())
+        let currentHour = previewCal.component(.hour, from: Date())
+        let dayKey = { (daysAgo: Int) -> String in
+            let d = previewCal.date(byAdding: .day, value: -daysAgo, to: previewToday) ?? previewToday
+            return previewDf.string(from: d)
         }
-        """
+        // 42-day synthetic telemetry curve (oldest -> today): multi-level savings, 5 overhead days, 3 idle days, 1 mixed day
+        let historySpec: [(req: Int, comp: Int, tok: Double, raw: Double, usd: Double)] = [
+            (18, 12, 42000, 95000, 0.14), (24, 16, 86000, 198000, 0.31), (0, 0, 0, 0, 0),
+            (31, 22, 165000, 380000, 0.62), (28, 19, -24000, 112000, -0.09), (14, 9, 19000, 44000, 0.06),
+            (9, 6, 12000, 28000, 0.04), (42, 31, 290000, 640000, 1.12), (38, 28, 210000, 480000, 0.78),
+            (22, 14, -68000, 140000, -0.26), (55, 42, 620000, 1380000, 2.45), (16, 11, 51000, 122000, 0.19),
+            (0, 0, 0, 0, 0), (11, 7, 29000, 66000, 0.11), (46, 35, 340000, 770000, 1.32),
+            (33, 24, 148000, 325000, 0.54), (29, 20, -18500, 92000, -0.07), (41, 30, 195000, 450000, 0.74),
+            (60, 48, 840000, 1890000, 3.20), (19, 13, 62000, 148000, 0.22), (8, 5, 14500, 31000, 0.05),
+            (27, 19, 98000, 224000, 0.36), (36, 27, 174000, 405000, 0.65), (44, 33, -112000, 310000, -0.41),
+            (51, 39, 412000, 910000, 1.62), (25, 18, -32225, 124000, 0.62), (0, 0, 0, 0, 0),
+            (17, 12, 54000, 130000, 0.21), (32, 23, 128000, 295000, 0.48), (48, 37, 256000, 580000, 0.96),
+            (39, 29, 168000, 390000, 0.63), (21, 15, 64000, 142000, 0.24), (15, 10, -28000, 88000, -0.11),
+            (47, 36, 310000, 710000, 1.18), (54, 42, 480000, 1090000, 1.84), (29, 21, 118000, 274000, 0.44),
+            (35, 26, 176000, 410000, 0.68), (49, 38, 385000, 890000, 1.48), (26, 19, 104000, 240000, 0.39),
+            (45, 34, 338800, 823000, 1.29), (38, 28, 184000, 412000, 0.71)
+        ]
+        var dailyHistoryArr: [[String: Any]] = []
+        for (idx, item) in historySpec.enumerated() {
+            let daysAgo = historySpec.count - 1 - idx
+            let base = max(abs(item.tok) * 2.1, item.req > 0 ? 42000 : 0)
+            var topModels: [[String: Any]] = []
+            if item.req > 0 {
+                if item.tok < 0 {
+                    topModels = [
+                        ["model": "claude-fable-5-2", "requests": max(1, item.req / 2), "saved_tokens": item.tok * 1.35, "saved_usd": item.usd * 1.25],
+                        ["model": "gemini-4-argon-high", "requests": max(1, item.req / 2), "saved_tokens": abs(item.tok) * 0.35, "saved_usd": max(0.02, abs(item.usd) * 0.25)],
+                    ]
+                } else {
+                    topModels = [
+                        ["model": "gemini-4-argon-high", "requests": max(1, item.req * 3 / 5), "saved_tokens": item.tok * 0.68, "saved_usd": item.usd * 0.65],
+                        ["model": "claude-opus-5-6", "requests": max(1, item.req * 2 / 5), "saved_tokens": item.tok * 0.32, "saved_usd": item.usd * 0.35],
+                    ]
+                }
+            }
+            dailyHistoryArr.append([
+                "date": dayKey(daysAgo),
+                "requests": item.req,
+                "compressed": item.comp,
+                "imaged": item.comp / 2,
+                "text_compressed": item.comp - item.comp / 2,
+                "baseline_input_weighted": base,
+                "actual_input_weighted": max(0, base - item.tok),
+                "saved_tokens": item.tok,
+                "raw_saved_tokens": item.raw,
+                "saved_pct": base > 0 ? (item.tok / base * 100.0) : 0,
+                "saved_usd": item.usd,
+                "cliff_saved_usd": 0,
+                "is_today": daysAgo == 0,
+                "top_models": topModels,
+            ])
+        }
+        let daily14Arr = Array(dailyHistoryArr.suffix(14))
+        let hourlyPattern: [(req: Int, tok: Double, usd: Double)] = [
+            (2, 4200, 0.02), (0, 0, 0), (0, 0, 0), (1, 1800, 0.01),
+            (5, -18400, -0.06), (3, 9600, 0.04), (8, -32225, 0.62), (11, 48000, 0.19),
+            (14, 72000, 0.28), (19, 118000, 0.46), (12, 54000, 0.21), (9, 31000, 0.12),
+            (16, 94000, 0.37), (22, 165000, 0.64), (7, -29500, -0.11), (13, 68000, 0.26),
+            (18, 124000, 0.48), (15, 86000, 0.34), (10, 44000, 0.17), (12, 62000, 0.24),
+            (17, 108000, 0.42), (14, 78000, 0.31), (9, 39000, 0.15), (6, 28000, 0.11),
+        ]
+        var hourlyArr: [[String: Any]] = []
+        for h in 0...max(0, min(23, currentHour)) {
+            let p = hourlyPattern[h]
+            let base = max(abs(p.tok) * 2.2, p.req > 0 ? 12000 : 0)
+            let hTop: [[String: Any]] = p.req > 0
+                ? [
+                    ["model": p.tok < 0 ? "claude-opus-5-6" : "gemini-4-argon-high", "requests": max(1, p.req * 2 / 3), "saved_tokens": p.tok * 0.72, "saved_usd": p.usd * 0.68],
+                    ["model": p.tok < 0 ? "gemini-helium-high" : "gpt-6.3-astra", "requests": max(1, p.req / 3), "saved_tokens": p.tok * 0.28, "saved_usd": p.usd * 0.32],
+                ]
+                : []
+            hourlyArr.append([
+                "hour": h,
+                "requests": p.req,
+                "compressed": p.req > 0 ? max(1, p.req - 1) : 0,
+                "imaged": p.req / 2,
+                "text_compressed": p.req - p.req / 2,
+                "baseline_input_weighted": base,
+                "actual_input_weighted": max(0, base - p.tok),
+                "saved_tokens": p.tok,
+                "raw_saved_tokens": abs(p.tok) * 2.1,
+                "saved_pct": base > 0 ? (p.tok / base * 100.0) : 0,
+                "saved_usd": p.usd,
+                "cliff_saved_usd": 0,
+                "is_current_hour": h == currentHour,
+                "top_models": hTop,
+            ])
+        }
+        let futureUntil = (Date().timeIntervalSince1970 + 5 * 3600) * 1000
+        let rsiDict: [String: Any] = [
+            "format": 1,
+            "tracked_models": 19,
+            "demoted_models": 2,
+            "models": [
+                [
+                    "model": "claude-opus-5-6",
+                    "turns": 412,
+                    "imaged_turns": 28,
+                    "fiche_bust_rate": 0.08,
+                    "ewma_weighted_saved": -4120,
+                    "cusum_negative_wtd": 0.42,
+                    "optical_demoted": true,
+                    "demoted_until_ms": futureUntil,
+                    "demote_reason": "rsi_optical_negative_roi: cusum=0.420 >= 0.35, demoting to text for 6h",
+                    "write_read_asymmetry": 40,
+                    "max_payback_reads": 4,
+                    "freeze_warm_prefix": true,
+                ],
+                [
+                    "model": "claude-fable-5-2",
+                    "turns": 284,
+                    "imaged_turns": 19,
+                    "fiche_bust_rate": 0.11,
+                    "ewma_weighted_saved": -1890,
+                    "cusum_negative_wtd": 0.37,
+                    "optical_demoted": true,
+                    "demoted_until_ms": futureUntil,
+                    "demote_reason": "rsi_optical_negative_roi: cusum=0.370 >= 0.35, demoting to text for 6h",
+                    "write_read_asymmetry": 80,
+                    "max_payback_reads": 4,
+                    "freeze_warm_prefix": true,
+                ],
+                [
+                    "model": "gemini-4-argon-high",
+                    "turns": 890,
+                    "imaged_turns": 612,
+                    "fiche_bust_rate": 0.01,
+                    "ewma_weighted_saved": 14800,
+                    "cusum_negative_wtd": 0,
+                    "optical_demoted": false,
+                    "write_read_asymmetry": 20,
+                    "max_payback_reads": 6,
+                    "freeze_warm_prefix": true,
+                ],
+            ],
+        ]
+        let todayObj = dailyHistoryArr.last ?? [:]
+        let statsDict: [String: Any] = [
+            "requests": 14,
+            "compressed_requests": 7,
+            "imaged_requests": 7,
+            "text_compressed_requests": 0,
+            "passthrough": 7,
+            "baseline_input_weighted": 88420,
+            "actual_input_weighted": 36140,
+            "saved_input_tokens": 52280,
+            "raw_saved_tokens": 123500,
+            "saved_pct": 59.1,
+            "saved_usd": 0.142,
+            "cliff_avoided_events": 0,
+            "cliff_saved_usd": 0,
+            "uptime_sec": 528,
+            "compression_enabled": true,
+            "render_cache": [
+                "entries": 4,
+                "bytes": 548743,
+                "max_bytes": 67108864,
+                "hits": 8,
+                "misses": 4,
+                "evictions": 0,
+                "oversized": 0,
+            ],
+            "rollup_relay": [
+                "sealed_days": historySpec.count - 1,
+                "last_sealed_date": dayKey(1),
+                "live_date": dayKey(0),
+                "cache_hit": true,
+            ],
+            "today": todayObj,
+            "daily": daily14Arr,
+            "daily_history": dailyHistoryArr,
+            "hourly_today": hourlyArr,
+            "rsi_governor": rsiDict,
+            "by_model": [
+                "gemini-4-argon-high": [
+                    "requests": 7,
+                    "compressed": 7,
+                    "imaged": 7,
+                    "text_compressed": 0,
+                    "baseline_input_weighted": 57220,
+                    "actual_input_weighted": 23340,
+                    "saved_tokens": 33880,
+                    "raw_saved_tokens": 82300,
+                    "saved_pct": 59.2,
+                    "saved_usd": 0.094,
+                    "cliff_avoided_events": 0,
+                    "cliff_saved_usd": 0,
+                ],
+                "claude-opus-5": [
+                    "requests": 4,
+                    "compressed": 4,
+                    "imaged": 0,
+                    "text_compressed": 4,
+                    "baseline_input_weighted": 31200,
+                    "actual_input_weighted": 12800,
+                    "saved_tokens": 18400,
+                    "raw_saved_tokens": 41200,
+                    "saved_pct": 59.0,
+                    "saved_usd": 0.048,
+                    "cliff_avoided_events": 0,
+                    "cliff_saved_usd": 0,
+                ],
+                "claude-fable-5-2": [
+                    "requests": 6,
+                    "compressed": 4,
+                    "imaged": 2,
+                    "text_compressed": 2,
+                    "baseline_input_weighted": 44000,
+                    "actual_input_weighted": 49280,
+                    "saved_tokens": -5280,
+                    "raw_saved_tokens": 18200,
+                    "saved_pct": -12.0,
+                    "saved_usd": -0.042,
+                    "cliff_avoided_events": 0,
+                    "cliff_saved_usd": 0,
+                ],
+            ],
+        ]
+        let statsData = (try? JSONSerialization.data(withJSONObject: statsDict)) ?? Data()
         let lastTurnJSON = """
         {
           "has_new_turn": true,
           "lastTurn": {
             "model": "gemini-4-argon-high",
             "saved_tokens": 19706,
+            "weighted_saved_tokens": 8420,
             "saved_pct": 45.2,
             "saved_usd": 0.0142,
             "stages": ["image", "ws"],
@@ -443,13 +588,14 @@ final class DaemonController: ObservableObject {
             "turns": 7,
             "compressed_turns": 7,
             "saved_tokens": 123500,
+            "weighted_saved_tokens": 52280,
             "saved_usd": 0.0432,
             "avg_cache_hit_pct": 72
           }
         }
         """
         self.health = try? decoder.decode(HealthResponse.self, from: Data(healthJSON.utf8))
-        self.stats = try? decoder.decode(ProxyStatsResponse.self, from: Data(statsJSON.utf8))
+        self.stats = try? decoder.decode(ProxyStatsResponse.self, from: statsData)
         self.lastTurn = try? decoder.decode(LastTurnResponse.self, from: Data(lastTurnJSON.utf8))
         self.plugins = [
             PluginDescriptor(id: "optical-microfiche", name: "Optical Microfiche", description: "Renders bulky stale context into dense lossless PNG pages.", kind: .stage, source: "builtin", enabled: true, mutable: false),
@@ -633,6 +779,16 @@ final class DaemonController: ObservableObject {
                 }
                 return lhs.model < rhs.model
             } ?? []
+    }
+
+    func rsiModel(for modelId: String) -> RsiGovernorModelInfo? {
+        guard let list = stats?.rsiGovernor?.models, !list.isEmpty else { return nil }
+        let target = modelId.lowercased()
+        let base = target.split(separator: "/").last.map(String.init) ?? target
+        return list.first { m in
+            let cand = m.model.lowercased()
+            return cand == target || cand == base || cand.split(separator: "/").last.map(String.init) == base
+        }
     }
 
     // MARK: - Polling Lifecycle

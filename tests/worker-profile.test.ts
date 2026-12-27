@@ -25,7 +25,7 @@ describe('Cloudflare Worker model profiles', () => {
 
     try {
       const body = JSON.stringify({
-        model: 'claude-opus-5',
+        model: 'claude-fable-5',
         max_tokens: 16,
         system: Array.from({ length: 1800 }, (_, i) => `setting_${i}=value_${i * 7919}`).join('\n'),
         messages: [{ role: 'user', content: 'continue' }],

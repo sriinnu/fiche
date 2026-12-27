@@ -137,6 +137,16 @@ import {
   mergeModelBases,
   type KoshaRegistrySnapshot,
 } from './kosha-sync.js';
+import {
+  refreshKoshaLiveOverlay,
+  startKoshaLiveOverlayWatcher,
+} from './kosha-live-overlay.js';
+import {
+  configureRsiPersistence,
+  flushRsiState,
+  resolveRsiStatePath,
+  saveRsiStateFile,
+} from './rsi-store.js';
 
 /** Runtime config. The core transform tuning comes from DEFAULTS in
  *  transform.ts; startup knobs cover deployment plus emergency GPT scope
@@ -1505,6 +1515,8 @@ const SERVICE_PASSTHROUGH_ENV_KEYS = [
   'FICHE_FOLLOW_HOSTS',
   'FICHE_MODELS',
   'FICHE_FORCE_IMAGES',
+  'FICHE_KOSHA_OVERLAY',
+  'KOSHA_REGISTRY',
 ] as const;
 
 function resolveServiceLabel(): string {
@@ -1742,7 +1754,7 @@ async function fetchHealth(port: number, timeoutMs = 2_500): Promise<Record<stri
 }
 
 /** Launchd cold-spawn + dashboard replay budget before reporting readiness. */
-const SERVICE_READY_TIMEOUT_MS = 25_000;
+const SERVICE_READY_TIMEOUT_MS = 60_000;
 
 async function pollHealth(
   port: number,
@@ -1797,6 +1809,7 @@ Usage:
   const domainTarget = `gui/${uid}`;
   const serviceTarget = `${domainTarget}/${serviceLabel}`;
 
+  const skipLaunchctl = dryRun || process.env.FICHE_SERVICE_NO_LAUNCHCTL === '1';
   const emitResult = (payload: Record<string, unknown>, humanLine: string, code = 0): number => {
     if (jsonFlag) process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     else console.log(humanLine);
@@ -1896,7 +1909,7 @@ Usage:
         1,
       );
     }
-    const health = dryRun ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid);
+    const health = skipLaunchctl ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid);
     return emitResult(
       {
         ok: true,
@@ -2250,7 +2263,7 @@ Usage:
         1,
       );
     }
-    const health = dryRun ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS);
+    const health = skipLaunchctl ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS);
     return emitResult(
       { ok: true, action: 'start', dry_run: dryRun, label: serviceLabel, running: Boolean(health), pid: health?.pid ?? null, port, plist_path: plistPath },
       `[fiche service] ${dryRun ? 'would start' : `started${health ? ` (pid=${health.pid})` : ''}`}`,
@@ -2286,7 +2299,7 @@ Usage:
       1,
     );
   }
-  const health = dryRun ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid);
+  const health = skipLaunchctl ? null : await pollHealth(port, SERVICE_READY_TIMEOUT_MS, prevPid);
   return emitResult(
     { ok: true, action: 'restart', dry_run: dryRun, label: serviceLabel, running: Boolean(health), pid: health?.pid ?? null, port, plist_path: plistPath },
     `[fiche service] ${dryRun ? 'would restart' : `restarted${health ? ` (pid=${health.pid})` : ''}`}`,
@@ -2826,6 +2839,62 @@ async function main(): Promise<void> {
     if (out) process.stdout.write(out + '\n');
     if (err) process.stderr.write(err + '\n');
     process.exit(code); // server never starts
+  }
+  if (argv[0] === 'ledger' && argv[1] === 'reaudit') {
+    const asJson = argv.includes('--json');
+    const port = parseEnvPort(resolvePortEnvRaw());
+    const eventsPath = defaultEventsFilePath();
+    let payload: Record<string, unknown> | undefined;
+    try {
+      const controlToken = readExistingWarpToken();
+      const res = await fetch(`http://127.0.0.1:${port}/api/ledger/reaudit`, {
+        method: 'POST',
+        ...(controlToken ? { headers: { 'x-fiche-control-token': controlToken } } : {}),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (res.ok) {
+        payload = (await res.json()) as Record<string, unknown>;
+        payload.mode = 'live_daemon';
+      }
+    } catch {
+      // Daemon offline — rebuild offline directly against events.jsonl*
+    }
+    if (!payload) {
+      applyConfigFileDefaults();
+      refreshKoshaLiveOverlay();
+      const d = new DashboardState({
+        eventsFile: eventsPath,
+        sidecarDir: path.join(path.dirname(eventsPath), 'bodies'),
+      });
+      await d.replay(eventsPath, { forceRebuild: true });
+      saveRsiStateFile(resolveRsiStatePath(eventsPath));
+      const s = (await d.serveStats().json()) as {
+        requests: number;
+        saved_input_tokens: number;
+        saved_usd: number;
+        pricing_assumptions?: { usd_unpriced_requests?: number };
+        rollup_relay?: { sealed_days?: number };
+      };
+      payload = {
+        ok: true,
+        mode: 'offline',
+        sealed_days: s.rollup_relay?.sealed_days ?? 0,
+        requests: s.requests,
+        saved_input_tokens: s.saved_input_tokens,
+        saved_usd: s.saved_usd,
+        usd_unpriced_requests: s.pricing_assumptions?.usd_unpriced_requests ?? 0,
+      };
+    }
+    if (asJson) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(
+        `[fiche] ledger reaudit (${String(payload.mode)}): sealed_days=${String(payload.sealed_days)} ` +
+          `requests=${String(payload.requests)} saved_input_tokens=${String(payload.saved_input_tokens)} ` +
+          `saved_usd=${String(payload.saved_usd)} unpriced=${String(payload.usd_unpriced_requests)}`,
+      );
+    }
+    process.exit(0);
   }
   if (argv[0] === 'calibrate') {
     const code = await runCalibrationCli(argv.slice(1));
@@ -3533,10 +3602,13 @@ async function main(): Promise<void> {
   // open, so we drop idle sockets immediately, allow active SSE streams to
   // drain up to `shutdownDrainMs` (default 60s when activeProxyRequests > 0,
   // 1.5s when idle), and let a second signal exit immediately.
+  let stopKoshaWatcher: (() => void) | null = null;
   let flushedOnExit = false;
   const flushAndExit = async (exitCode: number): Promise<void> => {
     if (!flushedOnExit) {
       flushedOnExit = true;
+      stopKoshaWatcher?.();
+      stopKoshaWatcher = null;
       if (pendingOnRequests.size > 0) {
         await Promise.race([
           Promise.allSettled([...pendingOnRequests]),
@@ -3547,6 +3619,7 @@ async function main(): Promise<void> {
       upstreamFetch.destroy();
       flushSessionState();
       flushMmuPersistence();
+      flushRsiState();
       // Flush+close the tracker so we don't drop the last few events on exit.
       if (tracker instanceof FileTracker) tracker.close();
     }
@@ -3564,9 +3637,12 @@ async function main(): Promise<void> {
       console.log(`[fiche] ${sig} again — forcing exit`);
       if (!flushedOnExit) {
         flushedOnExit = true;
+        stopKoshaWatcher?.();
+        stopKoshaWatcher = null;
         upstreamFetch.destroy();
         flushSessionState();
         flushMmuPersistence();
+        flushRsiState();
         if (tracker instanceof FileTracker) tracker.close();
       }
       process.exit(130);
@@ -3741,9 +3817,25 @@ async function main(): Promise<void> {
         verifyControlToken: verifyWarpAuthHeader,
       },
     );
+    // Day-0 live Kosha price overlay + closed-loop RSI state persistence before replay.
+    const overlayStatus = refreshKoshaLiveOverlay();
+    if (overlayStatus.active) {
+      console.log(
+        `[fiche] kosha-overlay: active (${overlayStatus.addedModels} added, ${overlayStatus.updatedModels} updated from ${overlayStatus.source})`,
+      );
+    }
+    stopKoshaWatcher = startKoshaLiveOverlayWatcher();
+    const rsiDisabled = /^(0|false|no|off)$/i.test(process.env.FICHE_RSI_STATE ?? '');
+    if (opts.sessionStateFile && !rsiDisabled) {
+      configureRsiPersistence(resolveRsiStatePath(opts.sessionStateFile));
+    } else {
+      configureRsiPersistence(null);
+    }
+
     // Seed the "recent requests" table from the JSONL log so a process restart
     // doesn't reset what you can see in the UI. Best-effort; ignored on error.
     await dashboard.replay(opts.eventsFile).catch(() => {});
+    flushRsiState();
 
     // Follow the agent to its own third-party host (warp Host, or /to/<host>/).
     upstreamRegistry = buildUpstreamRegistry(parseUpstreamHosts(readBrandEnv('UPSTREAM_HOSTS')));

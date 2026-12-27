@@ -93,7 +93,8 @@ describe('review fixes', () => {
   it('keeps FORCE_IMAGES from imaging a model that is not allowlisted', () => {
     delete process.env.INKLING_FORCE_IMAGES;
     expect(shouldImageModel('claude-fable-5', true)).toBe(true);
-    expect(shouldImageModel('claude-opus-5', true)).toBe(true);
+    expect(shouldImageModel('claude-opus-5', true)).toBe(false);
+    expect(shouldImageModel('claude-opus-5-6', true)).toBe(false);
     expect(shouldImageModel('claude-opus-5-5', true)).toBe(false);
     expect(shouldImageModel('claude-opus-5-5', true, true)).toBe(true);
     expect(shouldImageModel('grok-4.7', false)).toBe(false);

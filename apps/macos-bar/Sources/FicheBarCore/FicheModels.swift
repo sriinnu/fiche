@@ -101,6 +101,19 @@ public enum DaemonPhase: String, Sendable, Equatable {
 
 // MARK: - GET /api/health
 
+public struct RuntimeOverlayInfo: Decodable, Sendable, Equatable {
+    public let snapshot: String?
+    public let addedModels: Int
+    public let updatedModels: Int
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.snapshot = c.firstString("snapshot")
+        self.addedModels = c.firstInt("added_models", "addedModels") ?? 0
+        self.updatedModels = c.firstInt("updated_models", "updatedModels") ?? 0
+    }
+}
+
 public struct HealthResponse: Decodable, Sendable, Equatable {
     public let ok: Bool
     public let name: String?
@@ -111,6 +124,7 @@ public struct HealthResponse: Decodable, Sendable, Equatable {
     public let uptimeSec: Double?
     public let compressionEnabled: Bool?
     public let priceMode: String?
+    public let runtimeOverlay: RuntimeOverlayInfo?
     public let allowedModels: [String]?
     public let enabledProviders: [String]?
     public let eventsFile: String?
@@ -127,6 +141,8 @@ public struct HealthResponse: Decodable, Sendable, Equatable {
         self.uptimeSec = c.firstDouble("uptime_sec", "uptimeSec")
         self.compressionEnabled = c.firstBool("compression_enabled", "compressionEnabled")
         self.priceMode = c.firstString("price_mode", "priceMode")
+        self.runtimeOverlay = (try? c.decodeIfPresent(RuntimeOverlayInfo.self, forKey: DynamicCodingKey("runtime_overlay")))
+            ?? (try? c.decodeIfPresent(RuntimeOverlayInfo.self, forKey: DynamicCodingKey("runtimeOverlay")))
         self.allowedModels = c.firstStringArray("allowed_models", "allowedModels")
         self.enabledProviders = c.firstStringArray("enabled_providers", "enabledProviders")
         self.eventsFile = c.firstString("events_file", "eventsFile")
@@ -182,6 +198,30 @@ public struct PricingAssumptions: Decodable, Sendable, Equatable {
     }
 }
 
+public struct BucketModelSlice: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    public let model: String
+    public let requests: Int
+    public let savedTokens: Double
+    public let savedUsd: Double
+
+    public var id: String { model }
+
+    public init(model: String, requests: Int, savedTokens: Double, savedUsd: Double) {
+        self.model = model
+        self.requests = requests
+        self.savedTokens = savedTokens
+        self.savedUsd = savedUsd
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.model = c.firstString("model") ?? "unknown"
+        self.requests = c.firstInt("requests") ?? 0
+        self.savedTokens = c.firstDouble("saved_tokens", "savedTokens") ?? 0
+        self.savedUsd = c.firstDouble("saved_usd", "savedUsd") ?? 0
+    }
+}
+
 public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
     public let date: String
     public let requests: Int
@@ -196,6 +236,7 @@ public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
     public let savedUsd: Double
     public let cliffSavedUsd: Double
     public let isToday: Bool
+    public let topModels: [BucketModelSlice]
 
     public var id: String { date }
 
@@ -222,7 +263,8 @@ public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
         savedPct: Double = 0,
         savedUsd: Double = 0,
         cliffSavedUsd: Double = 0,
-        isToday: Bool = false
+        isToday: Bool = false,
+        topModels: [BucketModelSlice] = []
     ) {
         self.date = date
         self.requests = requests
@@ -237,6 +279,7 @@ public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
         self.savedUsd = savedUsd
         self.cliffSavedUsd = cliffSavedUsd
         self.isToday = isToday
+        self.topModels = topModels
     }
 
     public init(from decoder: Decoder) throws {
@@ -256,6 +299,9 @@ public struct DailySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
         self.savedUsd = c.firstDouble("saved_usd", "savedUsd") ?? 0
         self.cliffSavedUsd = c.firstDouble("cliff_saved_usd", "cliffSavedUsd") ?? 0
         self.isToday = c.firstBool("is_today", "isToday") ?? false
+        self.topModels = (try? c.decodeIfPresent([BucketModelSlice].self, forKey: DynamicCodingKey("top_models")))
+            ?? (try? c.decodeIfPresent([BucketModelSlice].self, forKey: DynamicCodingKey("topModels")))
+            ?? []
     }
 }
 
@@ -273,6 +319,7 @@ public struct HourlySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
     public let savedUsd: Double
     public let cliffSavedUsd: Double
     public let isCurrentHour: Bool
+    public let topModels: [BucketModelSlice]
 
     public var id: Int { hour }
     public var hourLabel: String { String(format: "%02d:00", hour) }
@@ -294,6 +341,9 @@ public struct HourlySavingsPoint: Decodable, Identifiable, Sendable, Equatable {
         self.savedUsd = c.firstDouble("saved_usd", "savedUsd") ?? 0
         self.cliffSavedUsd = c.firstDouble("cliff_saved_usd", "cliffSavedUsd") ?? 0
         self.isCurrentHour = c.firstBool("is_current_hour", "isCurrentHour") ?? false
+        self.topModels = (try? c.decodeIfPresent([BucketModelSlice].self, forKey: DynamicCodingKey("top_models")))
+            ?? (try? c.decodeIfPresent([BucketModelSlice].self, forKey: DynamicCodingKey("topModels")))
+            ?? []
     }
 }
 
@@ -459,6 +509,83 @@ public enum ModelStatsScope: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+public enum MenuBarStyle: String, CaseIterable, Identifiable, Sendable {
+    case colorIrisRail
+    case colorIris
+    case monochrome
+    case compactMetric
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .colorIrisRail: return "Iris+Rail"
+        case .colorIris: return "Color Iris"
+        case .monochrome: return "Mono"
+        case .compactMetric: return "Metric"
+        }
+    }
+
+    public var showsText: Bool {
+        self == .compactMetric
+    }
+}
+
+public enum IrisHealthState: Sendable, Equatable {
+    case saving
+    case warmingOrBurn
+    case cliffGlint
+    case paused
+    case starting
+    case stopped
+}
+
+public struct RsiGovernorModelInfo: Decodable, Sendable, Equatable, Identifiable {
+    public let model: String
+    public let turns: Int
+    public let imagedTurns: Int
+    public let ficheBustRate: Double
+    public let ewmaWeightedSaved: Double
+    public let cusumNegativeWtd: Double
+    public let opticalDemoted: Bool
+    public let demotedUntilMs: Double?
+    public let demoteReason: String?
+    public let writeReadAsymmetry: Double?
+    public let maxPaybackReads: Int
+    public let freezeWarmPrefix: Bool
+
+    public var id: String { model }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.model = c.firstString("model") ?? ""
+        self.turns = c.firstInt("turns") ?? 0
+        self.imagedTurns = c.firstInt("imaged_turns", "imagedTurns") ?? 0
+        self.ficheBustRate = c.firstDouble("fiche_bust_rate", "ficheBustRate") ?? 0
+        self.ewmaWeightedSaved = c.firstDouble("ewma_weighted_saved", "ewmaWeightedSaved") ?? 0
+        self.cusumNegativeWtd = c.firstDouble("cusum_negative_wtd", "cusumNegativeWtd") ?? 0
+        self.opticalDemoted = c.firstBool("optical_demoted", "opticalDemoted") ?? false
+        self.demotedUntilMs = c.firstDouble("demoted_until_ms", "demotedUntilMs")
+        self.demoteReason = c.firstString("demote_reason", "demoteReason")
+        self.writeReadAsymmetry = c.firstDouble("write_read_asymmetry", "writeReadAsymmetry")
+        self.maxPaybackReads = c.firstInt("max_payback_reads", "maxPaybackReads") ?? 0
+        self.freezeWarmPrefix = c.firstBool("freeze_warm_prefix", "freezeWarmPrefix") ?? false
+    }
+}
+
+public struct RsiGovernorSummaryInfo: Decodable, Sendable, Equatable {
+    public let trackedModels: Int
+    public let demotedModels: Int
+    public let models: [RsiGovernorModelInfo]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: DynamicCodingKey.self)
+        self.trackedModels = c.firstInt("tracked_models", "trackedModels") ?? 0
+        self.demotedModels = c.firstInt("demoted_models", "demotedModels") ?? 0
+        self.models = (try? c.decodeIfPresent([RsiGovernorModelInfo].self, forKey: DynamicCodingKey("models"))) ?? []
+    }
+}
+
 public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
     public let requests: Int
     public let compressedRequests: Int
@@ -488,6 +615,26 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
     public let hourlyToday: [HourlySavingsPoint]
     public let dailyHistory: [DailySavingsPoint]
     public let rollupRelay: RollupRelayInfo?
+    public let rsiGovernor: RsiGovernorSummaryInfo?
+
+    public func irisHealthState(phase: DaemonPhase, cliffGlintActive: Bool = false) -> IrisHealthState {
+        switch phase {
+        case .stopped:
+            return .stopped
+        case .starting:
+            return .starting
+        case .paused:
+            return .paused
+        case .live:
+            if cliffGlintActive {
+                return .cliffGlint
+            }
+            if let t = today, t.compressed >= 5, t.savedTokens < 0 {
+                return .warmingOrBurn
+            }
+            return .saving
+        }
+    }
 
     public func models(for scope: ModelStatsScope) -> [String: ModelStats] {
         switch scope {
@@ -518,6 +665,9 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
             if let count = pricingAssumptions?.usdUnpricedRequests, count > 0 {
                 lines.append("Excludes \(count) unpriced \(count == 1 ? "request" : "requests").")
             }
+        }
+        if let rsi = rsiGovernor, rsi.demotedModels > 0 {
+            lines.append("RSI Governor: \(rsi.demotedModels) \(rsi.demotedModels == 1 ? "model" : "models") demoted to text.")
         }
         return lines.joined(separator: "\n")
     }
@@ -563,6 +713,8 @@ public struct ProxyStatsResponse: Decodable, Sendable, Equatable {
             ?? []
         self.rollupRelay = (try? c.decodeIfPresent(RollupRelayInfo.self, forKey: DynamicCodingKey("rollup_relay")))
             ?? (try? c.decodeIfPresent(RollupRelayInfo.self, forKey: DynamicCodingKey("rollupRelay")))
+        self.rsiGovernor = (try? c.decodeIfPresent(RsiGovernorSummaryInfo.self, forKey: DynamicCodingKey("rsi_governor")))
+            ?? (try? c.decodeIfPresent(RsiGovernorSummaryInfo.self, forKey: DynamicCodingKey("rsiGovernor")))
     }
 }
 
@@ -820,17 +972,22 @@ public struct ModelCatalogItem: Decodable, Identifiable, Sendable, Equatable {
 
     public static let curatedDefaults: [ModelCatalogItem] = [
         ModelCatalogItem(id: "claude-fable-5", label: "Claude Fable 5", family: "Anthropic", hint: "Optical + 4-layer"),
+        ModelCatalogItem(id: "claude-opus-5-6", label: "Claude Opus 5.6", family: "Anthropic", hint: "4-layer text"),
+        ModelCatalogItem(id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", family: "Anthropic", hint: "4-layer text"),
         ModelCatalogItem(id: "claude-opus-5-5", label: "Claude Opus 5.5", family: "Anthropic", hint: "4-layer text"),
         ModelCatalogItem(id: "gemini", label: "Gemini (all)", family: "Google", hint: "Optical + 4-layer"),
-        ModelCatalogItem(id: "gpt-6-astra", label: "GPT-6 Astra", family: "OpenAI", hint: "4-layer text"),
-        ModelCatalogItem(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", family: "OpenAI", hint: "4-layer text"),
+        ModelCatalogItem(id: "gemini-helium", label: "Gemini Helium", family: "Google", hint: "4-layer text"),
         ModelCatalogItem(id: "gpt-6.3-astra", label: "GPT-6.3 Astra", family: "OpenAI", hint: "4-layer text"),
+        ModelCatalogItem(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", family: "OpenAI", hint: "4-layer text"),
+        ModelCatalogItem(id: "gpt-6-astra", label: "GPT-6 Astra", family: "OpenAI", hint: "4-layer text"),
         ModelCatalogItem(id: "gpt-6-sol", label: "GPT-6 Sol", family: "OpenAI", hint: "14px optical"),
         ModelCatalogItem(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", family: "OpenAI", hint: "14px optical"),
         ModelCatalogItem(id: "gpt-6.2-sol", label: "GPT-6.2 Sol", family: "OpenAI", hint: "14px optical"),
         ModelCatalogItem(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", family: "OpenAI", hint: "Optical + 4-layer"),
         ModelCatalogItem(id: "gpt-6-luna", label: "GPT-6 Luna", family: "OpenAI", hint: "Optical + 4-layer"),
         ModelCatalogItem(id: "deepseek", label: "DeepSeek", family: "DeepSeek", hint: "4-layer text"),
+        ModelCatalogItem(id: "deepseek-v4.1-flash", label: "DeepSeek v4.1 Flash", family: "DeepSeek", hint: "4-layer text"),
+        ModelCatalogItem(id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro", family: "Moonshot", hint: "4-layer text"),
         ModelCatalogItem(id: "kimi", label: "Kimi", family: "Moonshot", hint: "4-layer text"),
         ModelCatalogItem(id: "glm", label: "GLM", family: "Zhipu", hint: "4-layer text"),
         ModelCatalogItem(id: "grok", label: "Grok", family: "xAI", hint: "4-layer text"),
@@ -1328,11 +1485,20 @@ public enum Fmt {
         return savedPct > 0 ? "\(mag) saved" : "+\(mag) cost"
     }
 
-    /// Unambiguous dollar delta (`"$1.20 saved"` when >0, `"$1.20 cost"` when <0).
+    /// Unambiguous dollar delta (`"$1.20 saved"` when >0, `"+$1.20 cost"` when <0).
     public static func savingsUsd(_ savedUsd: Double) -> String {
         guard savedUsd.isFinite, savedUsd != 0 else { return "$0.00" }
         let mag = usd(abs(savedUsd))
-        return savedUsd > 0 ? "\(mag) saved" : "\(mag) cost"
+        return savedUsd > 0 ? "\(mag) saved" : "+\(mag) cost"
+    }
+
+    /// Maps `magnitude` against `maxMagnitude` on a perceptual `log1p` curve in `[0, 1]`,
+    /// preventing a single outlier bucket from washing out normal days/hours.
+    public static func perceptualIntensity(magnitude: Double, maxMagnitude: Double) -> Double {
+        guard magnitude.isFinite, maxMagnitude.isFinite, magnitude > 0, maxMagnitude > 0 else { return 0 }
+        let den = log1p(maxMagnitude)
+        guard den > 0 else { return 0 }
+        return min(1.0, max(0.0, log1p(magnitude) / den))
     }
 
     public static func usd(_ raw: Double) -> String {

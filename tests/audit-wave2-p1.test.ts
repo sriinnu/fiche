@@ -610,7 +610,7 @@ describe('Wave 2 P1 audit regressions', () => {
         input_tokens: 100,
       };
       const newEv = {
-        ts: '2026-11-20T12:00:00.000Z',
+        ts: new Date().toISOString(),
         path: '/v1/messages',
         status: 200,
         compressed: true,

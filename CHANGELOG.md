@@ -4,6 +4,13 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.6
+
+- **Kosha `v1.20.0` 3-Tier Price Table & Day-0 Hot-Overlay (`src/kosha-price-table.ts`, `src/kosha-live-overlay.ts`, `src/core/{pricing,reader-tier}.ts`)**: Added mtime-memoized runtime `~/.kosha/registry.json` hot-overlay covering `claude-opus-5-6`, `claude-sonnet-5-6`, `gemini-helium`, `gpt-6.3-astra` (`272K` cliff), `glm-5.4`, `kimi-k3.1-pro`, and `qwen4-35b-a3b`, plus fail-closed `TEXT_ONLY` gating for uncalibrated optical models.
+- **Closed-Loop RSI Governor (`src/core/rsi-governor.ts`, `src/rsi-store.ts`, `src/core/openai.ts`)**: Persists per-model EWMA + Page's CUSUM telemetry at `~/.fiche/rsi-state.json` (`0o600`), automatically demoting negative-ROI optical tiers (`6h–24h`), tightening `maxPaybackReads` (`4–6`) under `20×–80×` write/read cache asymmetry, freezing warm prefixes, and adding `forwardedChatCount` parity for `openai_chat`.
+- **Counterfactual Cache-Warmth Fix & Rollup v3 (`src/core/baseline.ts`, `src/daily-rollup.ts`, `src/dashboard.ts`, `src/sessions.ts`, `src/turn-report.ts`)**: Fixed counterfactual warmth attribution (`max(cr, cacheable - cc)`), bumped `DAILY_ROLLUP_ACCOUNTING_VERSION = 3` with lossless pre-rotation carry-forward, added `fiche ledger reaudit [--json]` and `POST /api/ledger/reaudit`, and attached per-bucket `top_models` breakdown slices to `daily_history` and `hourly_today`.
+- **`FicheBar` Chronos Band, Living-Color `Iris+Rail` & RSI Visibility (`apps/macos-bar/`)**: Added the `23×18pt` zero-text living-color `Iris+Rail` menubar icon (4-style picker), unified `CHRONOS` activity band (`1D · 1W · 14D · 1M · 1Y · All` + `Tok | USD`, `log1p` perceptual contrast, recessed idle pinholes, opposite-polarity corner pips, and `1M` Inspector Loupe with per-day model drilldown), wallet-centric polarity grammar, and Hero/Models Kosha Day-0 + `RSI→TEXT` badges.
+
 ## 0.21.5
 
 - Fiche excludes turns with missing input usage from savings. For sessions with partial coverage, the turn report shows how many turns have input usage data. FicheBar distinguishes raw tokens removed from estimated savings after cache discounts.

@@ -21,6 +21,7 @@ import { readBrandEnv } from './env.js';
 import { getCalibratedProfileMatch } from './calibration.js';
 import { hasGeminiMeasuredProfile } from './gemini-model-profiles.js';
 import { imagingRejection } from './imaging-health.js';
+import { rsiOpticalDemotion } from './rsi-governor.js';
 
 export type ReaderTier = 'image' | 'text';
 
@@ -29,7 +30,6 @@ const IMAGE_READER = [
   GEMINI_READER_RE,
   /claude-fable-5/,
   /claude-opus-4[.-](?:[7-9]|\d{2,})(?:[-@.:]|$)/,
-  /claude-opus-5(?:[-@.:]|$)/,
   /(?:^|\/)gpt-(?:5\.6|(?:[6-9]|\d{2,})(?:\.\d+)?)-sol(?:-|$|\[)/,
 ];
 
@@ -49,9 +49,11 @@ function modelIds(model: string | null | undefined): string[] {
  *  FICHE_MODELS lists them. Unmeasured ids not listed here are text as well
  *  (readerCapability's final branch); this list only names known families. */
 const TEXT_ONLY = [
-  // Dash, dot or Vertex `@version` spellings: claude-opus-5-5, claude-opus-5.5,
+  // Fail-closed: Claude Opus/Sonnet/Haiku 5.x, 6.x+ point releases (including
+  // 5-5, 5-6, etc.) stay on 4-layer text hygiene until explicitly calibrated.
+  // Dash, dot or Vertex `@version` spellings: claude-opus-5-6, claude-opus-5.5,
   // claude-opus-5-5@20261001.
-  /claude-(?:opus|sonnet|haiku)-5[-.]5(?:[-@.:]|$)/,
+  /claude-(?:opus|sonnet|haiku)-(?:5(?:[-.]\d+)?|[6-9](?:[-.]\d+)?|\d{2,}(?:[-.]\d+)?)(?:[-@.:]|$)/,
   /claude-(?:[\d.-]+)?haiku(?:[-@.:]|$)/,
   // Legacy / unmeasured OpenAI families routed to deterministic text hygiene.
   /(?:^|[/.])gpt-5\.5(?:[-@.:]|$)/,
@@ -59,9 +61,10 @@ const TEXT_ONLY = [
   /(?:^|[/.])o4-mini(?:[-@.:]|$)/,
   // grok-4.7, x-ai/grok-4.7, x-ai.grok-4.7.
   /(?:^|[/.])grok(?:-|$)/,
-  // Gemini 4 hydrogen, carbon, and neon have no reading measurements yet; the
-  // `gemini` image rule would otherwise give them argon's profile blind.
+  // Gemini 4 hydrogen, carbon, neon, and Gemini Helium have no reading
+  // measurements yet; keep them on 4-layer text hygiene until calibrated.
   /gemini-4-(?:hydrogen|carbon|neon)/,
+  /gemini-helium(?:[-@.:]|$)/,
   // GPT-6+ Astra scored 2/15 hex and 26/98 gist on Spleen 5x8 (docs/BENCHMARKS.md);
   // keep all 6.x/7+ Astra releases on 4-layer text hygiene by default unless FICHE_FORCE_IMAGES=1.
   /(?:^|\/)gpt-(?:[6-9]|\d{2,})(?:\.\d+)?-astra(?:-|$|\[)/,
@@ -105,6 +108,8 @@ export type ImagingDecisionReason =
   /** Reader is capable, but the upstream refuses its imaged requests
    *  (imaging-health.ts); text until the hold ends. */
   | 'upstream_rejected'
+  /** RSI Governor auto-demoted this model to text after sustained negative ROI. */
+  | 'rsi_demoted'
   /** The model is not in the imaging scope (FICHE_MODELS / chips). */
   | 'not_in_scope'
   /** No model id to decide on. */
@@ -164,6 +169,10 @@ export function readerDecision(model: string | null | undefined, forceImages?: b
   const rejection = imagingRejection(model);
   if (rejection) {
     return { tier: 'text', reason: 'upstream_rejected', detail: rejection.reason ?? undefined };
+  }
+  const demotion = rsiOpticalDemotion(model);
+  if (demotion) {
+    return { tier: 'text', reason: 'rsi_demoted', detail: demotion.reason };
   }
   return cap;
 }

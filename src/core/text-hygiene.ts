@@ -31,7 +31,7 @@ import {
 import { getAllowedModelBases } from './applicability.js';
 import { readBrandEnv } from './env.js';
 import { CasiIndex, createCasiIndex } from './casi-delta.js';
-import { forwardedResponsesCount } from './prefix-attribution.js';
+import { forwardedChatCount, forwardedResponsesCount } from './prefix-attribution.js';
 import { getGlobalPrefixTape, INITIAL_PREFIX_HASH, tapeHash64Hex } from './prefix-tape.js';
 import { gptTokenCount, hasLongUnbrokenBpeChunk } from './gpt-tokens.js';
 import { resolvePriceRates } from './pricing.js';
@@ -43,6 +43,7 @@ import {
 } from './schema-compiler.js';
 import {
   getCacheCircuitBreakerState,
+  hasAnySealedStage2Key,
   getPinnedSessionSkills,
   getSessionCacheHealthSignals,
   hasStage2SealKey,
@@ -1943,8 +1944,13 @@ function runWireTextEngine(args: {
   // replays bit-identically behind later cache_control breakpoints (zero self-bust), while an
   // unsealed mid-prefix block covered by a live breakpoint only mutates if rewrite payback beats horizon.
   const tStage2 = nowMs();
+  const hasAnySealed = hasAnySealedStage2Key(sessionKey);
+  const immutableFrontier = args.forwardedCount ?? totalMessages - 2;
   for (let i = 0; i < toolSlots.length; i++) {
     const tSlot = toolSlots[i]!;
+    if (immutablePrefix && !hasAnySealed && tSlot.msgIndex < immutableFrontier) {
+      continue;
+    }
     const cur = origToolTexts[i]!;
     const origHash = tapeHash64Hex(cur);
     const signature = `${tSlot.refId}\0${cur.length}:${origHash}`;
@@ -1972,7 +1978,7 @@ function runWireTextEngine(args: {
       );
       const covered = wire === 'openai_responses' ? coverage.coveringTtlSec > 0 : coverage.downstreamTokens > 0;
       // Developer messages can follow a whole batch of fresh tool results.
-      const behindFrontier = tSlot.msgIndex < (args.forwardedCount ?? totalMessages - 2);
+      const behindFrontier = tSlot.msgIndex < immutableFrontier;
       if (covered || behindFrontier) {
         continue;
       }
@@ -2776,7 +2782,7 @@ function resolveMarkerTtl(
 /** Clean OpenAI Chat Completions `role==='tool'` (+ TSCG/CASI/ACDC when enabled) in place. */
 export function applyOpenAIChatTextHygiene(
   req: { tools?: unknown[]; messages?: unknown[]; prompt_cache_retention?: unknown; prompt_cache_breakpoint?: unknown },
-  opts?: TextHygieneOptions,
+  opts?: TextHygieneOptions & { threadKey?: string },
 ): WireHygieneStats {
   const staticSlots: StaticTextSlot[] = [];
   const toolSlots: TextEpochBlock[] = [];
@@ -2959,6 +2965,9 @@ export function applyOpenAIChatTextHygiene(
   ) {
     return emptyWireStats();
   }
+  const forwardedCount = opts?.immutablePrefixHygiene && opts.sessionKey && toolSlots.length
+    ? forwardedChatCount(req, opts.sessionKey, opts.threadKey)
+    : undefined;
   return runWireTextEngine({
     tools: Array.isArray(req.tools) ? req.tools : undefined,
     wire: 'openai_chat',
@@ -2967,6 +2976,7 @@ export function applyOpenAIChatTextHygiene(
     userSlots,
     seedBlocks,
     totalMessages: messages.length,
+    forwardedCount,
     msgTotalTokens,
     cacheBreakpoints,
     rawReq: req,

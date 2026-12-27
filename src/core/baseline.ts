@@ -112,7 +112,7 @@ export function deriveBaselineWarmth(
   ttlSec: number = CACHE_TTL_SEC,
   prefixSha?: string,
   toolsSha?: string,
-  opts?: { pxPrefixSha?: string; model?: string },
+  opts?: { pxPrefixSha?: string; model?: string; cacheCreateTokens?: number },
 ): { warm: boolean; prevCacheable: number } {
   const age = prev !== undefined ? nowSec - prev.ts : Number.POSITIVE_INFINITY;
   const samePrefix = prev === undefined
@@ -152,10 +152,21 @@ export function deriveBaselineWarmth(
     return { warm: false, prevCacheable: 0 };
   }
   // cr proves warmth. A fresh same-prefix prior gives the real reused/grown
-  // split; without one, assume full reuse (conservative for savings).
-  // (Unchanged from 0.15.0: tools hash does not gate the split.)
+  // split. Without one (e.g. brand-new subagent hitting only a shared static
+  // system/tools slab while creating brand-new task tokens), unproxied text
+  // also had to create those new tokens: bound reused prefix by
+  // max(cr, cacheable - cacheCreateTokens) instead of pretending 100% hit.
   const freshPrior = fresh && samePrefix;
-  return { warm: true, prevCacheable: freshPrior ? prev!.cacheable : cacheable };
+  if (freshPrior) {
+    return { warm: true, prevCacheable: prev!.cacheable };
+  }
+  const cc = typeof opts?.cacheCreateTokens === 'number' && opts.cacheCreateTokens > 0
+    ? opts.cacheCreateTokens
+    : 0;
+  const crossSessionReuse = cc > 0
+    ? Math.min(cacheable, Math.max(cr, cacheable - cc))
+    : cacheable;
+  return { warm: true, prevCacheable: crossSessionReuse };
 }
 
 /**

@@ -53,7 +53,8 @@ describe('per-turn savings telemetry, proxy headers, MCP live stats & plugin hoo
   it.each([
     { input: 20_000, cached: 0, usd: 0.008 },
     { input: 20_000, cached: 18_000, usd: 0.0004 },
-    { input: 210_000, cached: 200_000, usd: 0.0008 },
+    { input: 210_000, cached: 200_000, usd: 0.0004 }, // Kosha v1.20.0 moved Astra 6.3 cliff from 200K -> 272K
+    { input: 280_000, cached: 200_000, usd: 0.0008 }, // Above 272K cliff: 2x rate ($16 in / $0.80 cr)
   ])('prices Astra 6.3 text savings with $input input and $cached cached tokens', ({ input, cached, usd }) => {
     process.env.FICHE_PRICES = 'kosha';
     const turn = computeTurnSnapshot({
