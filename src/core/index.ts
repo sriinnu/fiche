@@ -46,7 +46,20 @@ export {
 export { transformOpenAIChatCompletions, transformOpenAIResponses, resolveVisionCost, openAIVisionTokens } from './openai.js';
 export { transformAnyRequest, countBillable } from './request-transform.js';
 export { readerTier } from './reader-tier.js';
-export { supportsExplicitPromptCacheBreakpoint, scrubPromptCacheBreakpoint } from './codex-cache.js';
+export {
+  BREAKPOINT_REJECTION_HOLD_MS,
+  bodyHasPromptCacheBreakpoint,
+  isPromptCacheBreakpointError,
+  isPromptCacheBreakpointRejected,
+  notePromptCacheBreakpointRejection,
+  promptCacheBreakpointRejectionsSnapshot,
+  resetPromptCacheBreakpointHealth,
+  scrubPromptCacheBreakpoint,
+  supportsExplicitPromptCacheBreakpoint,
+  type BreakpointCredentialKind,
+  type BreakpointRejectionRecord,
+  type PromptCacheRoute,
+} from './codex-cache.js';
 export { createProxy, type ProxyConfig, type ProxyEvent } from './proxy.js';
 export {
   createProviderRouter,

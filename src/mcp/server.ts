@@ -91,7 +91,7 @@ export const MCP_TOOLS = [
   ),
   tool(
     'transform_request',
-    'Run fiche on an LLM request JSON object: bulky context becomes images for strong page readers (Gemini, Fable 5, Sol 5.6/6.1/6.2); text-tier models run the 4-layer deterministic text compiler (TSCG+TOON+CASI+ACDC) with zero image rendering and pass clean payloads through unchanged. Set upstream to https://chatgpt.com or any /backend-api/codex/ path to force-strip prompt_cache_breakpoint.' + COST_NOTE,
+    'Run fiche on an LLM request JSON object: bulky context becomes images for strong page readers (Gemini, Fable 5, Sol 5.6/6.1/6.2); text-tier models run the 4-layer deterministic text compiler (TSCG+TOON+CASI+ACDC) with zero image rendering and pass clean payloads through unchanged. Explicit prompt_cache_breakpoint injection is off by default (opt-in via FICHE_OPENAI_CACHE_BREAKPOINTS=1 for exactStaticBaseline profiles, or cacheBreakpoints: true in FICHE_GPT_PROFILES) and is stripped for chatgpt.com and /backend-api/codex/ routes (the proxy also suppresses/strips on ChatGPT OAuth oauth-jwt / chatgpt-account-id headers).' + COST_NOTE,
     {
       request: { type: 'object', description: 'Provider request JSON (Anthropic messages, OpenAI responses, chat completions, or Gemini).' },
       model: { type: 'string', description: 'Model id. Overrides request.model when set.' },
@@ -267,7 +267,7 @@ async function callTool(name: string, args: Record<string, unknown>) {
       name: SERVER_NAME,
       version: SERVER_VERSION,
       protocol: MCP_PROTOCOL,
-      codex: 'prompt_cache_breakpoint is omitted for chatgpt.com and /backend-api/codex/responses',
+      codex: 'prompt_cache_breakpoint is off by default (opt-in via FICHE_OPENAI_CACHE_BREAKPOINTS=1 or cacheBreakpoints: true) and automatically suppressed/scrubbed on ChatGPT OAuth (oauth-jwt / chatgpt-account-id), chatgpt.com, and /backend-api/codex/ routes',
       proxy,
     });
   }
@@ -638,8 +638,8 @@ async function callTool(name: string, args: Record<string, unknown>) {
         wire,
         forceImages: args.forceImages === true ? true : args.forceImages === false ? false : undefined,
         ...(textHygiene !== undefined ? { textHygiene } : {}),
-        route: { upstream, pathname },
-        explicitPromptCacheBreakpoints: supportsExplicitPromptCacheBreakpoint({ upstream, pathname }),
+        route: { upstream, pathname, model },
+        explicitPromptCacheBreakpoints: supportsExplicitPromptCacheBreakpoint({ upstream, pathname, model }),
       });
       stats.tokensSaved += result.report.savedVsOriginal;
       let transformed: unknown;

@@ -8,7 +8,12 @@
  */
 import { gptTokenCount as o200kCountTokens } from './gpt-tokens.js';
 import { isFicheSupportedModel, isInConfiguredModelBases } from './applicability.js';
-import { scrubPromptCacheBreakpoint, supportsExplicitPromptCacheBreakpoint, type PromptCacheRoute } from './codex-cache.js';
+import {
+  bodyHasPromptCacheBreakpoint,
+  scrubPromptCacheBreakpoint,
+  supportsExplicitPromptCacheBreakpoint,
+  type PromptCacheRoute,
+} from './codex-cache.js';
 import { transformOpenAIChatCompletions, transformOpenAIResponses } from './openai.js';
 import { transformGoogleGenerateContent } from './google.js';
 import { shouldImageModel, type ReaderTier } from './reader-tier.js';
@@ -100,10 +105,12 @@ function chargedImageTokens(info: TransformInfo, model: string | undefined): num
   return dims.reduce((sum, dim) => sum + visionTokens(pricing, dim.width, dim.height), 0);
 }
 
-function allowBreakpoints(options: RequestTransformOptions): boolean {
+function allowBreakpoints(options: RequestTransformOptions, model: string | undefined): boolean {
   if (options.explicitPromptCacheBreakpoints === false) return false;
-  if (options.route && !supportsExplicitPromptCacheBreakpoint(options.route)) return false;
-  return true;
+  return supportsExplicitPromptCacheBreakpoint({
+    ...options.route,
+    model: options.route?.model ?? model,
+  });
 }
 
 /**
@@ -134,7 +141,7 @@ export async function transformAnyRequest(
     options.stageToggles?.optical !== false &&
     shouldImageModel(model, inScope, options.forceImages);
   const tier: ReaderTier = imageThisRequest ? 'image' : 'text';
-  const allow = allowBreakpoints(options);
+  const allow = allowBreakpoints(options, model);
   const imageTier = imageThisRequest;
   const canRunTextHygiene =
     hygieneActive &&
@@ -197,7 +204,7 @@ export async function transformAnyRequest(
     billableTokens,
     savedVsOriginal,
     savedPercent: originalTokens > 0 ? Math.round((savedVsOriginal / originalTokens) * 1000) / 10 : 0,
-    promptCacheBreakpoint: dec.decode(outBody).includes('"prompt_cache_breakpoint"'),
+    promptCacheBreakpoint: bodyHasPromptCacheBreakpoint(outBody),
     reason: info.reason,
   };
   return { body: outBody, info, report };

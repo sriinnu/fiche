@@ -780,7 +780,14 @@ Environment (legacy INKLING_* aliases are also accepted):
                           text compiler (TSCG+TOON+CASI+ACDC), not images,
                           unless FICHE_FORCE_IMAGES=1.
   FICHE_FORCE_IMAGES      1 images weak readers too (Claude 5.5, Grok). Does not
-                          re-enable prompt_cache_breakpoint on ChatGPT Codex.
+                          re-enable prompt_cache_breakpoint on ChatGPT OAuth
+                          (oauth-jwt / chatgpt-account-id) or Codex routes.
+  FICHE_OPENAI_CACHE_BREAKPOINTS  1/true/yes/on opts in to explicit
+                          prompt_cache_breakpoint injection on
+                          exact-static-baseline OpenAI profiles (off by
+                          default; override per model with cacheBreakpoints:
+                          true/false in FICHE_GPT_PROFILES). Always suppressed
+                          and scrubbed on ChatGPT OAuth and Codex routes.
   FICHE_CONFIG            JSON config path (default ~/.config/fiche/config.json)
                           supports {"providers": [...], "models": [...],
                           "custom_hosts": [...], "mmu_max_pages": N,

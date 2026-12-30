@@ -42,7 +42,13 @@ import { withClientToolRoundShape } from './client-tool-round.js';
 import { isGoogleInferencePath, parseGoogleModelFromPath, transformGoogleGenerateContent } from './google.js';
 import { isGeminiModel } from './gemini-model-profiles.js';
 import { resolveGptProfile } from './gpt-model-profiles.js';
-import { scrubPromptCacheBreakpoint, supportsExplicitPromptCacheBreakpoint } from './codex-cache.js';
+import {
+  bodyHasPromptCacheBreakpoint,
+  isPromptCacheBreakpointError,
+  notePromptCacheBreakpointRejection,
+  scrubPromptCacheBreakpoint,
+  supportsExplicitPromptCacheBreakpoint,
+} from './codex-cache.js';
 import {
   DEFAULT_UPSTREAM_REGISTRY,
   isFollowRefusal,
@@ -1739,7 +1745,7 @@ export type InboundCredential =
 const ANTHROPIC_BEARER_RE = /\bsk-ant-/i;
 const API_KEY_BEARER_RE = /^Bearer\s+sk-/i;
 /** Three base64url segments whose first decodes to a JSON header (`eyJ…`). */
-const JWT_BEARER_RE = /^Bearer\s+eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
+const JWT_BEARER_RE = /^[Bb][Ee][Aa][Rr][Ee][Rr]\s+eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
 
 export function classifyInboundCredential(headers: Headers): InboundCredential {
   const authorization = headers.get('authorization') ?? '';
@@ -2280,6 +2286,8 @@ let responseContentType: string | undefined;
     let transformMs: number | undefined;
     // True only when upstream actually received Fiche-rendered images on this request.
     let requestImagedUpstream = false;
+    // True only when fiche itself injected prompt_cache_breakpoint into this request.
+    let ficheInjectedBreakpoint = false;
     // Why the baseline count_tokens probe failed (status + upstream error), if it did.
     let baselineProbeError: string | undefined;
     const fetchImpl = config.fetch ?? globalThis.fetch;
@@ -2795,10 +2803,21 @@ let responseContentType: string | undefined;
               ? anthropicMessagesToOpenAIChat(bodyIn, chatStamp ?? undefined)
               : bodyIn;
           const routeModel = effectiveModel ?? model ?? undefined;
-          // Third-party hosts never get the OpenAI-only breakpoint field.
+          const inboundCredForBreakpoints = classifyInboundCredential(req.headers);
+          const hasChatGptAccountHeader = (req.headers.get('chatgpt-account-id') ?? '').trim() !== '';
+          const breakpointUpstream = bridgedGptMessages
+            ? openAIUpstream
+            : providerPrefixed
+              ? passthroughUpstream
+              : resolvedOpenAIUpstream;
+          // Third-party hosts, Codex, ChatGPT OAuth/account-scoped sessions, and learned
+          // rejected (upstream, model) pairs never get the OpenAI-only breakpoint field.
           const allowBreakpoints = !follow && supportsExplicitPromptCacheBreakpoint({
             pathname: url.pathname,
-            upstream: resolvedOpenAIUpstream,
+            upstream: breakpointUpstream,
+            credential: inboundCredForBreakpoints,
+            hasChatGptAccountHeader,
+            model: routeModel,
           });
           // Opting a model in enables hygiene; only measured or calibrated readers
           // (or FICHE_FORCE_IMAGES=1, unless upstream is rejecting images) receive images.
@@ -2882,6 +2901,10 @@ let responseContentType: string | undefined;
               // Fail open if response/body scrubbing encounters an unexpected shape.
             }
           }
+          ficheInjectedBreakpoint =
+            (isOpenAIResponses || bridgedGptMessages) &&
+            !bodyHasPromptCacheBreakpoint(bridgeBody) &&
+            bodyHasPromptCacheBreakpoint(r.body);
           transformMs = Date.now() - tTransform;
           // CloudCode PA (`/v1internal:*`) has no live `:countTokens` probe
           // wired here yet; text-hygiene turns record local o200k / char
@@ -3303,47 +3326,140 @@ let responseContentType: string | undefined;
     // Raced explicitly rather than trusting the fetch implementation to reject on
     // abort — the headers phase must be bounded even if the signal is ignored.
     const HEADERS_TIMEOUT = Symbol('headers-timeout');
-    const headersDeadline = new Promise<typeof HEADERS_TIMEOUT>((resolve) => {
-      if (headersTimeoutMs <= 0) return;
-      headersTimer = setTimeout(() => {
-        headersTimer = undefined;
-        timeoutKind = 'headers';
-        upstreamAbort.abort(new Error('fiche: upstream headers timeout'));
-        resolve(HEADERS_TIMEOUT);
-      }, headersTimeoutMs);
-    });
     const clearHeadersTimer = (): void => {
       if (headersTimer !== undefined) {
         clearTimeout(headersTimer);
         headersTimer = undefined;
       }
     };
-
-    let upstreamRes: Response | undefined;
-    try {
-      const upstreamFetch = fetchImpl(upstreamUrl, {
+    const fetchWithHeadersTimeout = async (body: BodyInit | null): Promise<Response> => {
+      const headersDeadline = new Promise<typeof HEADERS_TIMEOUT>((resolve) => {
+        if (headersTimeoutMs <= 0) return;
+        headersTimer = setTimeout(() => {
+          headersTimer = undefined;
+          timeoutKind = 'headers';
+          upstreamAbort.abort(new Error('fiche: upstream headers timeout'));
+          resolve(HEADERS_TIMEOUT);
+        }, headersTimeoutMs);
+      });
+      const attempt = fetchImpl(upstreamUrl, {
         method: req.method,
         headers: outHeaders,
         // Never auto-follow 3xx redirects upstream: cross-origin redirects could
         // forward x-api-key, x-goog-api-key, Authorization, or gateway headers.
         redirect: 'manual' as const,
-        body: bodyOut,
+        body,
         signal: upstreamAbort.signal,
         // duplex is required by spec when sending a stream as body
-        ...(bodyOut instanceof ReadableStream ? { duplex: 'half' } : {}),
+        ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as RequestInit);
-      const raced =
-        headersTimeoutMs > 0 ? await Promise.race([upstreamFetch, headersDeadline]) : await upstreamFetch;
-      clearHeadersTimer();
-      if (raced === HEADERS_TIMEOUT) {
-        // Abandoned: cancel any late response body so streams never linger unconsumed.
-        void upstreamFetch.then(
-          (lateRes) => lateRes.body?.cancel().catch(() => undefined),
-          () => undefined,
-        );
-        throw new Error('fiche: upstream headers timeout');
+      try {
+        const raced =
+          headersTimeoutMs > 0 ? await Promise.race([attempt, headersDeadline]) : await attempt;
+        if (raced === HEADERS_TIMEOUT) {
+          // Abandoned: cancel any late response body so streams never linger unconsumed.
+          void attempt.then(
+            (lateRes) => lateRes.body?.cancel().catch(() => undefined),
+            () => undefined,
+          );
+          throw new Error('fiche: upstream headers timeout');
+        }
+        return raced;
+      } finally {
+        clearHeadersTimer();
       }
-      upstreamRes = raced;
+    };
+    const readErrorPreview = async (
+      res: Response,
+      maxBytes = 65_536,
+      timeoutMs = 5_000,
+    ): Promise<string> => {
+      let cloned: Response;
+      try {
+        cloned = res.clone();
+      } catch {
+        return '';
+      }
+      if (!cloned.body) return '';
+      const reader = cloned.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const deadline = new Promise<{ done: true; value: undefined }>((resolve) => {
+          timer = setTimeout(() => resolve({ done: true, value: undefined }), timeoutMs);
+        });
+        while (total < maxBytes) {
+          const step = await Promise.race([reader.read(), deadline]);
+          if (step.done || !step.value) break;
+          const remaining = maxBytes - total;
+          const slice = step.value.byteLength > remaining ? step.value.subarray(0, remaining) : step.value;
+          chunks.push(slice);
+          total += slice.byteLength;
+          if (step.value.byteLength > remaining) break;
+        }
+      } catch {
+        return '';
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        void reader.cancel().catch(() => undefined);
+      }
+      if (total === 0) return '';
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      return new TextDecoder().decode(merged);
+    };
+
+    let upstreamRes: Response | undefined;
+    try {
+      upstreamRes = await fetchWithHeadersTimeout(bodyOut);
+      // Fail-open 1-shot scrub-and-replay when fiche itself injected
+      // prompt_cache_breakpoint and the upstream rejected it with HTTP 400.
+      if (
+        ficheInjectedBreakpoint &&
+        reqBodyBytes &&
+        upstreamRes.status === 400 &&
+        !upstreamAbort.signal.aborted
+      ) {
+        const errText = await readErrorPreview(
+          upstreamRes,
+          65_536,
+          Math.min(5_000, idleTimeoutMs > 0 ? idleTimeoutMs : 5_000),
+        );
+        if (isPromptCacheBreakpointError(upstreamRes.status, errText)) {
+          const scrubbedBody = scrubPromptCacheBreakpoint(reqBodyBytes);
+          if (scrubbedBody !== reqBodyBytes && !bodyHasPromptCacheBreakpoint(scrubbedBody)) {
+            const replayUpstream = bridgedGptMessages
+              ? openAIUpstream
+              : providerPrefixed
+                ? passthroughUpstream
+                : resolvedOpenAIUpstream;
+            notePromptCacheBreakpointRejection({
+              upstream: replayUpstream,
+              model: requestModel,
+              reason: 'upstream_http_400_prompt_cache_breakpoint',
+            });
+            await upstreamRes.body?.cancel().catch(() => undefined);
+            upstreamRes = undefined;
+            outHeaders.delete('content-length');
+            bodyOut = scrubbedBody as unknown as BodyInit;
+            reqBodyBytes = scrubbedBody;
+            if (info) info.serializedRequestBytes = scrubbedBody.byteLength;
+            if (scrubbedBody.byteLength > 0) {
+              reqBodySha256 = await sha256Bytes(scrubbedBody);
+              reqBodySha8 = reqBodySha256.slice(0, 8);
+            } else {
+              reqBodySha256 = undefined;
+              reqBodySha8 = undefined;
+            }
+            upstreamRes = await fetchWithHeadersTimeout(bodyOut);
+          }
+        }
+      }
       // Watch the raw upstream stream, before any bridge re-encodes it.
       upstreamRes = withIdleTimeout(upstreamRes, headersTimeoutMs, idleTimeoutMs, () => {
         timeoutKind = 'idle';

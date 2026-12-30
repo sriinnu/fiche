@@ -613,32 +613,51 @@ describe('cliff avoidance, kosha pricing & multi-provider support', () => {
       expect(events.at(-1)!.info?.imageCount ?? 0).toBeGreaterThan(0);
       delete process.env.INKLING_FORCE_IMAGES;
 
-      // gpt-6.2-sol images natively on /v1/responses (keeps breakpoint) and strips breakpoint on Codex path
-      const solDirect = await proxy(
+      // gpt-6.2-sol images natively on /v1/responses with explicit breakpoints off by default (Option C, #79)
+      const solDefault = await proxy(
         new Request('http://127.0.0.1/v1/responses', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: mkReqBody('gpt-6.2-sol'),
         }),
       );
-      expect(solDirect.status).toBe(200);
-      await solDirect.text();
-      await new Promise((r) => setTimeout(r, 15));
-      expect(events.at(-1)!.info?.imageCount ?? 0).toBeGreaterThan(0);
-      expect(bodyHasPromptCacheBreakpoint(sent.at(-1)!.body)).toBe(true);
-
-      const solCodex = await proxy(
-        new Request('http://127.0.0.1/backend-api/codex/responses', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: mkReqBody('gpt-6.2-sol'),
-        }),
-      );
-      expect(solCodex.status).toBe(200);
-      await solCodex.text();
+      expect(solDefault.status).toBe(200);
+      await solDefault.text();
       await new Promise((r) => setTimeout(r, 15));
       expect(events.at(-1)!.info?.imageCount ?? 0).toBeGreaterThan(0);
       expect(bodyHasPromptCacheBreakpoint(sent.at(-1)!.body)).toBe(false);
+
+      // When opted in, /v1/responses injects breakpoint while Codex path strips it
+      process.env.FICHE_OPENAI_CACHE_BREAKPOINTS = '1';
+      try {
+        const solDirect = await proxy(
+          new Request('http://127.0.0.1/v1/responses', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: mkReqBody('gpt-6.2-sol'),
+          }),
+        );
+        expect(solDirect.status).toBe(200);
+        await solDirect.text();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(events.at(-1)!.info?.imageCount ?? 0).toBeGreaterThan(0);
+        expect(bodyHasPromptCacheBreakpoint(sent.at(-1)!.body)).toBe(true);
+
+        const solCodex = await proxy(
+          new Request('http://127.0.0.1/backend-api/codex/responses', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: mkReqBody('gpt-6.2-sol'),
+          }),
+        );
+        expect(solCodex.status).toBe(200);
+        await solCodex.text();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(events.at(-1)!.info?.imageCount ?? 0).toBeGreaterThan(0);
+        expect(bodyHasPromptCacheBreakpoint(sent.at(-1)!.body)).toBe(false);
+      } finally {
+        delete process.env.FICHE_OPENAI_CACHE_BREAKPOINTS;
+      }
     } finally {
       globalThis.fetch = realFetch;
     }
