@@ -230,10 +230,17 @@ function responsesCacheBreakpoint(
   profile: GptModelProfile,
   allowExplicit: boolean,
 ): Record<string, unknown> {
-  // ChatGPT Codex rejects this field on every model whose profile started
-  // marking cacheBreakpoints. api.openai.com still receives it when the
-  // profile asks and the caller did not already pick a non-implicit mode.
-  if (!allowExplicit || profile.cacheBreakpoints !== true) return {};
+  // Default off: OpenAI Responses provides automatic prefix caching without the
+  // 1.25x explicit write surcharge, and ChatGPT OAuth rejects
+  // prompt_cache_breakpoint with HTTP 400 even on api.openai.com/v1/responses.
+  // Opt in via cacheBreakpoints: true or FICHE_OPENAI_CACHE_BREAKPOINTS=1 (for
+  // exactStaticBaseline profiles unless cacheBreakpoints is explicitly false).
+  if (!allowExplicit) return {};
+  const globalOptIn = /^(1|true|yes|on)$/i.test((readBrandEnv('OPENAI_CACHE_BREAKPOINTS') ?? '').trim());
+  const profileWants =
+    profile.cacheBreakpoints === true ||
+    (profile.cacheBreakpoints !== false && profile.exactStaticBaseline === true && globalOptIn);
+  if (!profileWants) return {};
   const mode = (req.prompt_cache_options as { mode?: string } | undefined)?.mode;
   return mode === undefined || mode === 'implicit'
     ? { prompt_cache_breakpoint: { mode: 'explicit' } }

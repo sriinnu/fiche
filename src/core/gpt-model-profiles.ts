@@ -210,7 +210,11 @@ export const DEFAULT_GPT_PROFILE: GptModelProfile = {
 
 const GPT56_SOL_PROFILE: GptModelProfile = {
   cacheWriteRate: 1.25,
-  cacheBreakpoints: true,
+  // Explicit `prompt_cache_breakpoint` defaults off: OpenAI Responses provides
+  // automatic prefix caching without the 1.25x explicit write surcharge, and
+  // ChatGPT OAuth (chatgpt.tokens.use.direct) rejects it with HTTP 400 even on
+  // api.openai.com/v1/responses. Opt in via FICHE_OPENAI_CACHE_BREAKPOINTS=1 or
+  // `cacheBreakpoints: true` in FICHE_GPT_PROFILES / INKLING_GPT_PROFILES.
   // GPT-5.6 / GPT-6.1 Sol original detail bills the submitted 32px patches without a patch cap.
   vision: { regime: 'patch', multiplier: 1 },
   ...GPT5_PRICING,
@@ -250,7 +254,10 @@ const GPT6_PROFILE: GptModelProfile = {
   maxHeightPx: H,
   cacheReadRate: 0.1,
   cacheWriteRate: 1.25,
-  cacheBreakpoints: true,
+  // Explicit `prompt_cache_breakpoint` defaults off (automatic prefix caching
+  // avoids the 1.25x write surcharge and ChatGPT OAuth HTTP 400 rejection).
+  // Opt in via FICHE_OPENAI_CACHE_BREAKPOINTS=1 or `cacheBreakpoints: true`
+  // in FICHE_GPT_PROFILES / INKLING_GPT_PROFILES.
   outputRate: 5,
   exactStaticBaseline: true,
   factSheetFormat: 'compact',

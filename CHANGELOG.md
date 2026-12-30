@@ -4,6 +4,13 @@
 features or behaviour changes, patch = fixes). Where the code comes from is in
 the README's Credits section.
 
+## 0.21.7
+
+- **Fix ChatGPT OAuth HTTP 400 on `api.openai.com/v1/responses` (`sriinnu/fiche#79`)**:
+  - Built-in OpenAI/GPT profiles now default `cacheBreakpoints` off (relying on OpenAI's automatic prefix caching without the `1.25×` explicit write surcharge); explicit injection is opt-in via `FICHE_OPENAI_CACHE_BREAKPOINTS=1` (for `exactStaticBaseline` profiles) or `cacheBreakpoints: true` in `FICHE_GPT_PROFILES`/`INKLING_GPT_PROFILES`.
+  - `supportsExplicitPromptCacheBreakpoint` (`src/core/codex-cache.ts`, `src/core/proxy.ts`) now also blocks `oauth-jwt` (including case-insensitive `Bearer` schemes per RFC 9110), `chatgpt-account-id` headers, and learned per-`(host, model)` HTTP 400 rejections (`BREAKPOINT_REJECTION_HOLD_MS = 24h`, keyed to the real outbound destination host including provider-prefixed gateway routes).
+  - Added bounded, timed 1-shot fail-open scrub-and-replay in `src/core/proxy.ts` when `fiche` itself injected `prompt_cache_breakpoint` and upstream answers HTTP 400 naming it — running before `withIdleTimeout`, wire bridging, and `noteImagingOutcome` so callers succeed with zero lost turns and no false imaged-4xx penalty.
+
 ## 0.21.6
 
 - **Kosha `v1.20.0` 3-Tier Price Table & Day-0 Hot-Overlay (`src/kosha-price-table.ts`, `src/kosha-live-overlay.ts`, `src/core/{pricing,reader-tier}.ts`)**: Added mtime-memoized runtime `~/.kosha/registry.json` hot-overlay covering `claude-opus-5-6`, `claude-sonnet-5-6`, `gemini-helium`, `gpt-6.3-astra` (`272K` cliff), `glm-5.4`, `kimi-k3.1-pro`, and `qwen4-35b-a3b`, plus fail-closed `TEXT_ONLY` gating for uncalibrated optical models.
